@@ -62,7 +62,7 @@ from memory.memory_manager import (
 # Only tools that are tied to live-session state stay inline in this file
 # (screen_process, close_camera, save_memory, manage_monitor, shutdown_jarvis,
 # system_status).
-from core import inputlock, outcome
+from core                     import inputlock, outcome, paths
 from core.action_loader import strip_meta
 from actions.screen_processor  import _capture_camera, _capture_screen
 from actions.system_monitor    import SystemMonitor, get_system_status
@@ -87,6 +87,11 @@ from core.viseme               import VisemeStream
 from core.wake_word            import (
     WakeWordDetector, is_ready as wake_is_ready, install_and_download as wake_install,
 )
+from core.security             import speaker_engine
+from core.security.ports       import MonotonicClock
+from core.security.profile_store import ProfileStore
+from core.security.speaker_engine import SherpaSpeakerEmbedder
+from core.security.voice_lock_service import VoiceLockService
 
 # How long the assistant stays awake with no user speech before it auto-sleeps
 # again (wake-word mode only).
@@ -759,6 +764,23 @@ class JarvisLive:
         self._wake_detector: WakeWordDetector | None = None
         self._wake_sleep_timeout = WAKE_SLEEP_TIMEOUT
 
+        # ── Voice Lock ───────────────────────────────────────────────────────
+        # Lazy embedder (sherpa_onnx is never imported here); gates mic audio
+        # and wake-word detection once enrolled and enabled.
+        self._voice_lock = VoiceLockService(
+            embedder_factory=SherpaSpeakerEmbedder,
+            store_factory=lambda dim: ProfileStore(
+                paths.config_dir() / "owner_voice.json",
+                "voice",
+                speaker_engine.MODEL_ID,
+                dim,
+            ),
+            log=self.ui.write_log,
+            clock=MonotonicClock(),
+            sample_rate=SEND_SAMPLE_RATE,
+        )
+        self.ui.voice_lock = self._voice_lock
+
         # Restore the saved push-to-talk preference. Doing it here rather than
         # in __init__ means the hotkey thread only exists once there is a
         # session to talk to.
@@ -789,6 +811,7 @@ class JarvisLive:
                 on_detect=self._on_wake_detected,
                 logger=lambda m: print(f"[Wake] {m}"),
                 notify=lambda m: self.ui.write_log(f"SYS: {m}"),
+                verify=lambda pcm: (not self._voice_lock.active) or self._voice_lock.verify_clip(pcm),
             )
         if not self._wake_detector.ready:
             return self._wake_detector.start()
@@ -797,6 +820,8 @@ class JarvisLive:
     def _on_wake_detected(self) -> None:
         """Called from the detector thread when 'Hey Jarvis' is heard."""
         self.wake(reason="wake word")
+        if self._voice_lock.active:
+            self._voice_lock.open_after_wake()
 
     def wake(self, reason: str = "wake word") -> None:
         if self._awake:
@@ -947,6 +972,11 @@ class JarvisLive:
     def _stop_engines(self) -> None:
         """Routines stop firing; a running background task stops after the round
         in flight and stays `running` on disk, which the next launch resumes."""
+        try:
+            if getattr(self, "_voice_lock", None) is not None:
+                self._voice_lock.stop()
+        except Exception as e:
+            print(f"[VoiceLock] shutdown: {e}")
         try:
             if getattr(self, "_routines", None) is not None:
                 self._routines.shutdown()
@@ -1317,6 +1347,8 @@ class JarvisLive:
         # signal — which is also why it is the more reliable of the two ways to
         # talk to one. Scheduled onto the loop because this may arrive on the
         # hotkey thread.
+        if not held and self._voice_lock.active:
+            self._voice_lock.ptt_released()
         if not held and self._engine is not None and self._loop is not None:
             try:
                 asyncio.run_coroutine_threadsafe(
@@ -1876,11 +1908,14 @@ class JarvisLive:
                 return
             
             if not self.ui.muted and not self._phone_active:
-                data = indata.tobytes()
-                loop.call_soon_threadsafe(
+                emit = lambda b: loop.call_soon_threadsafe(
                     self.out_queue.put_nowait,
-                    {"data": data, "mime_type": "audio/pcm"}
+                    {"data": b, "mime_type": "audio/pcm"},
                 )
+                if self._voice_lock.active or self._voice_lock.enrolling:
+                    self._voice_lock.feed(indata, emit)
+                else:
+                    emit(indata.tobytes())
                 # Feed the live mic level to the HUD so the waveform reacts to
                 # the user's actual voice while listening. Purely cosmetic — any
                 # failure here must never disturb the mic.
