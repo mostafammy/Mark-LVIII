@@ -17,12 +17,16 @@ CPU. The pretrained wake phrase used here is "Hey Jarvis".
 """
 from __future__ import annotations
 
+import collections
 import queue
 import subprocess
 import sys
 import threading
 from pathlib import Path
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
+
+if TYPE_CHECKING:
+    import numpy as np
 
 # Pretrained openwakeword model that listens for "Hey Jarvis".
 WAKE_MODEL = "hey_jarvis"
@@ -30,6 +34,8 @@ WAKE_MODEL = "hey_jarvis"
 DEFAULT_THRESHOLD = 0.5
 # Mic frames arrive at 16 kHz int16; this is just the detector's input rate.
 SAMPLE_RATE = 16000
+# Ring buffer duration (1.5 s @ 16 kHz) kept for optional speaker verification.
+_RING_SAMPLES = int(1.5 * SAMPLE_RATE)
 
 
 def is_installed() -> bool:
@@ -116,19 +122,24 @@ class WakeWordDetector:
     def __init__(self, on_detect: Callable[[], None],
                  threshold: float = DEFAULT_THRESHOLD,
                  logger: Callable[[str], None] = print,
-                 notify: Callable[[str], None] | None = None):
+                 notify: Callable[[str], None] | None = None,
+                 verify: Callable[[np.ndarray], bool] | None = None):
         self._on_detect = on_detect
         self._threshold = threshold
         self._logger    = logger
         # See PluginRegistry: `logger` is the console and gets everything,
         # `notify` is the activity log and gets only what the user must act on.
         self._notify    = notify or (lambda _msg: None)
+        self._verify    = verify
         self._queue: queue.Queue = queue.Queue(maxsize=50)
         self._thread: threading.Thread | None = None
         self._running = False
         self._model = None
         self._ready = False
         self._reset_pending = False
+        self._ring: collections.deque = collections.deque()
+        self._ring_samples = 0
+        self._ring_lock = threading.Lock()
 
     def start(self) -> bool:
         """Load the model and spawn the inference thread. Returns True on success.
@@ -194,6 +205,33 @@ class WakeWordDetector:
         except Exception:
             pass
 
+    def _append_ring(self, frame_1d: np.ndarray) -> None:
+        with self._ring_lock:
+            self._ring.append(frame_1d)
+            self._ring_samples += int(frame_1d.shape[0])
+            while self._ring_samples > _RING_SAMPLES and self._ring:
+                excess = self._ring_samples - _RING_SAMPLES
+                head = self._ring[0]
+                if int(head.shape[0]) <= excess:
+                    self._ring.popleft()
+                    self._ring_samples -= int(head.shape[0])
+                else:
+                    self._ring[0] = head[excess:]
+                    self._ring_samples -= excess
+
+    def _clear_ring(self) -> None:
+        with self._ring_lock:
+            self._ring.clear()
+            self._ring_samples = 0
+
+    def recent_audio(self) -> np.ndarray:
+        """Return up to the last 1.5 s (24000 samples) of int16 mono audio."""
+        import numpy as np
+        with self._ring_lock:
+            if not self._ring:
+                return np.zeros(0, dtype=np.int16)
+            return np.concatenate(list(self._ring)).astype(np.int16, copy=False)
+
     def _loop(self) -> None:
         import numpy as np
         while self._running:
@@ -204,7 +242,10 @@ class WakeWordDetector:
                 if self._reset_pending:
                     self._reset_pending = False
                     self._reset_model()
-                scores = self._model.predict(np.asarray(frame, dtype=np.int16))
+                    self._clear_ring()
+                arr = np.asarray(frame, dtype=np.int16).reshape(-1)
+                self._append_ring(arr)
+                scores = self._model.predict(arr)
                 score = 0.0
                 if isinstance(scores, dict):
                     # match the jarvis model regardless of exact key suffix
@@ -217,6 +258,17 @@ class WakeWordDetector:
                     # drain any backlog and clear the model, so one utterance is one wake
                     self._drain()
                     self._reset_model()
+                    clip = self.recent_audio()
+                    self._clear_ring()
+                    if self._verify is not None:
+                        try:
+                            verified = bool(self._verify(clip))
+                        except Exception as e:
+                            self._logger(f"Wake word: verify error — {e}")
+                            verified = False
+                        if not verified:
+                            self._logger("Wake word: voice not recognized — staying asleep.")
+                            continue
                     try:
                         self._on_detect()
                     except Exception as e:
@@ -227,6 +279,9 @@ class WakeWordDetector:
     def _drain(self) -> None:
         try:
             while True:
-                self._queue.get_nowait()
+                item = self._queue.get_nowait()
+                if item is None:
+                    self._queue.put_nowait(None)
+                    break
         except Exception:
             pass

@@ -188,6 +188,30 @@ def save_push_to_talk_enabled(enabled: bool) -> None:
     _save_flag("push_to_talk_enabled", enabled)
 
 
+def get_voice_lock_enabled() -> bool:
+    """Whether local Voice Lock speaker verification is enabled on the microphone."""
+    return bool(load_api_keys().get("voice_lock_enabled", False))
+
+
+def save_voice_lock_enabled(enabled: bool) -> None:
+    _save_flag("voice_lock_enabled", bool(enabled))
+
+
+def get_voice_lock_sensitivity() -> str:
+    """Return the Voice Lock sensitivity preset ('standard', 'balanced', 'strict')."""
+    from core.security.sensitivity import Sensitivity
+
+    raw = load_api_keys().get("voice_lock_sensitivity", Sensitivity.BALANCED.value)
+    return Sensitivity.parse(raw if isinstance(raw, str) else None).value
+
+
+def save_voice_lock_sensitivity(value: str) -> None:
+    from core.security.sensitivity import Sensitivity
+
+    raw = value.value if isinstance(value, Sensitivity) else value
+    _save_flag("voice_lock_sensitivity", Sensitivity.parse(raw).value)
+
+
 HUD_STYLES = ("deck", "face", "core")
 
 
