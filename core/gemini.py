@@ -183,28 +183,25 @@ _LADDERS = {
              "gemini-3.6-flash", "gemini-2.5-flash", "gemini-2.5-flash-lite"),
 }
 
-# The conversation's own model, and ONE careful fallback behind it.
+# The conversation's own model, and careful fallbacks behind it.
 #
-# Deliberately not a long ladder. The Live quota is not the one that runs out —
-# the text models are — and Live models are not interchangeable the way text
-# models are: they differ in which config fields they accept and in what they
-# can do, so falling through a list of them risks connecting to something that
-# behaves like a different assistant. The key also offers transcribe-live,
-# live-translate and a robotics streaming model, none of which are assistants
-# at all.
-#
-# So there are two: the current one, and the native-audio model this assistant
-# used before it, which is known to work here. A mismatch in config is already
-# survivable — the connect loop drops the tuning and proactive-audio fields and
-# reconnects when the server rejects them.
+# Deliberately excludes transcribe-live, live-translate and robotics streaming
+# models, none of which are assistants at all. Current conversational models
+# lead; older previews stay behind them so keys that still have quota on one
+# generation can step to another without stalling. A mismatch in config is
+# already survivable — the connect loop drops the tuning and proactive-audio
+# fields and reconnects when the server rejects them.
 LIVE_MODELS = (
+    "models/gemini-4-live",
+    "models/gemini-3.8-live",
     "models/gemini-3.1-flash-live-preview",
+    "models/gemini-2.5-flash-native-audio-latest",
     "models/gemini-2.5-flash-native-audio-preview-12-2025",
 )
 
 # The Live model to use for one-shot calls. main.py owns the real one; this is
 # only the fallback for when this module is imported without it (tests).
-_LIVE_FALLBACK = "models/gemini-3.1-flash-live-preview"
+_LIVE_FALLBACK = LIVE_MODELS[0]
 
 # How many one-shot Live sessions may exist at once.
 #
@@ -312,7 +309,9 @@ def is_key_error(err: str) -> bool:
 
 
 def is_quota_error(err: str) -> bool:
-    return "429" in err or "RESOURCE_EXHAUSTED" in err
+    low = err.lower()
+    return ("429" in err or "RESOURCE_EXHAUSTED" in err
+            or "exceeded your current quota" in low or "quota exceeded" in low)
 
 
 def is_unavailable_error(err: str) -> bool:
@@ -337,32 +336,42 @@ def is_gone_error(err: str) -> bool:
 
 def live_model() -> str:
     """The Live model to open the conversation with: the first rung that is not
-    resting. If every one is resting the ladder is used from the top anyway —
-    refusing to connect at all is never the better answer."""
-    for m in LIVE_MODELS:
-        if not _cooling(m):
-            return m
-    return LIVE_MODELS[0]
+    resting. When every rung is resting, prefer one resting for a passing reason
+    (quota, overload) over a model retired/unavailable to this key."""
+    return usable_rungs(LIVE_MODELS)[0]
 
 
-def note_live_failure(model: str, err: str) -> bool:
-    """Record why a Live model failed. True when it is worth trying the next.
+def all_live_cooling() -> bool:
+    """True when every model in LIVE_MODELS is currently on cooldown."""
+    return all(_cooling(m) for m in LIVE_MODELS)
+
+
+def note_live_failure(model: str, err: str) -> str:
+    """Record why a Live model failed. Returns the reason ('quota',
+    'unavailable', or 'gone') when it is worth trying the next, or '' otherwise.
 
     Only quota and availability move the ladder along. A bad API key or a
     dropped network is not the model's fault, and stepping down the ladder for
-    those would work through every model and reach the same wall four times.
+    those would work through every model and reach the same wall repeatedly.
     """
+    if is_key_error(err):
+        return ""
     if is_quota_error(err):
         _cool(model, _COOLDOWN_SECONDS)
         print(f"[Gemini] Live model {model} is out of quota — "
               f"switching for {_COOLDOWN_SECONDS // 60} minutes.")
-        return True
+        return "quota"
+    if is_unavailable_error(err):
+        _cool(model, _COOLDOWN_SECONDS)
+        print(f"[Gemini] Live model {model} is temporarily unavailable — "
+              f"switching for {_COOLDOWN_SECONDS // 60} minutes.")
+        return "unavailable"
     if is_gone_error(err):
         _cool(model, _GONE_SECONDS)
         print(f"[Gemini] Live model {model} is unavailable to this key — "
               f"setting it aside.")
-        return True
-    return False
+        return "gone"
+    return ""
 
 
 def _cooling(model: str) -> bool:

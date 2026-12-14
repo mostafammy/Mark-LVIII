@@ -107,7 +107,7 @@ PROMPT_PATH     = BASE_DIR / "core" / "prompt.txt"
 #
 # It is reassigned on every connect, so a model that runs out of quota is
 # stepped over and the assistant keeps talking instead of failing to start.
-LIVE_MODEL          = "models/gemini-3.1-flash-live-preview"
+LIVE_MODEL          = _gemini.LIVE_MODELS[0]
 CHANNELS            = 1
 SEND_SAMPLE_RATE    = 16000 
 RECEIVE_SAMPLE_RATE = 24000
@@ -2827,6 +2827,7 @@ class JarvisLive:
                     self._vision_last_time     = 0.0
                     self._interrupted          = False
 
+                    self._conn_backoff = 3
                     print("[JARVIS] Connected.")
                     if _resumed_with:
                         # Say it plainly: the difference between "it reconnected"
@@ -2926,116 +2927,8 @@ class JarvisLive:
             except SystemExit:
                 raise
             except BaseException as e:
-                # Catches both Exception and BaseExceptionGroup (Python 3.11+
-                # TaskGroup raises BaseExceptionGroup when tasks are cancelled
-                # externally, which `except Exception` would miss, letting the
-                # exception escape the while-loop and causing asyncio.run() to
-                # start shutdown — resulting in "executor after shutdown" errors).
-                # Voluntary reconnect (voice change) — not an error. Rebuild the
-                # session immediately with no backoff and no scary logs.
-                if _is_reconnect_signal(e):
-                    print("[JARVIS] Voluntary reconnect requested.")
-                    if not _keep_context_of(e):
-                        # A deliberate clean slate (voice change) — drop the
-                        # handle so the next connect really does start empty.
-                        self._resume_handle = None
-                    self._conn_backoff = 0
+                if await self._handle_session_error(e, live_model, _resumed_with):
                     continue
-
-                # A resumption handle the server will not accept — expired, or
-                # belonging to a session it has since dropped. Without this, the
-                # same dead handle would be replayed on every retry and the
-                # assistant would never come back at all: the feature meant to
-                # survive a reconnect would be the thing preventing one. Drop it
-                # once and let the next attempt start clean.
-                if _resumed_with and (
-                    "resum" in str(e).lower()
-                    or "handle" in str(e).lower()
-                    or "INVALID_ARGUMENT" in str(e)
-                    or "NOT_FOUND" in str(e)
-                ):
-                    print("[JARVIS] 🔗 Resumption handle rejected — starting a fresh session")
-                    self.ui.write_log("SYS: Could not restore the conversation — starting fresh.")
-                    self._resume_handle = None
-                    self._conn_backoff = 0
-                    continue
-
-                err_str = str(e)
-                print(f"[JARVIS] Error ({type(e).__name__}): {e}")
-                traceback.print_exc()
-
-                # Out of quota, or this model is not available to this key —
-                # step down the ladder and reconnect straight away. This is the
-                # difference between "JARVIS is quieter today" and "JARVIS does
-                # not start today": one model means one daily limit, and the
-                # limit always arrives mid-conversation.
-                if _gemini.note_live_failure(live_model, err_str):
-                    nxt = _gemini.live_model()
-                    self.ui.write_log(
-                        f"SYS: Switching to {nxt.split('/')[-1]} — the previous "
-                        f"model is out of quota."
-                        if nxt != live_model else
-                        "SYS: Every live model is rate-limited — retrying.")
-                    self._conn_backoff = 0 if nxt != live_model else 15
-                    if nxt == live_model:
-                        await asyncio.sleep(self._conn_backoff)
-                    continue
-
-                # Turn-taking / media / thinking knobs rejected by the server
-                # (preview API drift) — drop them first, because they are the
-                # newest fields and the cheapest to lose. Proactive audio is
-                # tried again on the next pass if the error persists.
-                if self._tuned_live and (
-                    "INVALID_ARGUMENT" in err_str
-                    or "Unknown name" in err_str
-                    or "unexpected keyword" in err_str
-                    or "realtime_input" in err_str.lower()
-                    or "media_resolution" in err_str.lower()
-                    or "thinking" in err_str.lower()
-                ):
-                    self._tuned_live = False
-                    print("[JARVIS] Live tuning rejected — reconnecting without it.")
-                    continue
-
-                # Proactive audio rejected by the server (preview API drift) —
-                # drop it and reconnect with the plain config.
-                if self._enhanced_live and (
-                    "INVALID_ARGUMENT" in err_str
-                    or "proactiv" in err_str.lower()
-                    or "Unknown name" in err_str
-                    or "unexpected keyword" in err_str
-                ):
-                    self._enhanced_live = False
-                    self.ui.write_log(
-                        "SYS: Proactive audio unavailable — reconnecting without it."
-                    )
-                    continue
-
-                # Invalid API key — stop hammering the API, prompt re-configuration
-                if "API key not valid" in err_str or "1007" in err_str:
-                    self.ui.write_log("ERR: API key invalid — please re-enter your key.")
-                    self.ui.set_state("SLEEPING")
-                    self.ui.prompt_reconfig()
-                    while not self.ui._win._ready:
-                        await asyncio.sleep(1)
-                    print("[JARVIS] New API key saved — reconnecting...")
-                    self._conn_backoff = 3
-                    continue
-
-                # Network / timeout errors — log clearly and back off
-                is_net_err = any(k in err_str for k in (
-                    "TimeoutError", "timed out", "getaddrinfo", "CancelledError",
-                    "ConnectionRefusedError", "OSError", "Cannot connect",
-                ))
-                if is_net_err:
-                    _conn_backoff = min(getattr(self, "_conn_backoff", 3) * 2, 60)
-                    self._conn_backoff = _conn_backoff
-                    self.ui.write_log(
-                        f"NET: Connection failed — retrying in {_conn_backoff}s. "
-                        "(a VPN may be required)"
-                    )
-                else:
-                    self._conn_backoff = 3
             finally:
                 self.session = None
                 # Only save if there was a real conversation (≥3 turns)
@@ -3051,6 +2944,141 @@ class JarvisLive:
             delay = getattr(self, "_conn_backoff", 3)
             print(f"[JARVIS] Reconnecting in {delay}s...")
             await asyncio.sleep(delay)
+
+    async def _prompt_invalid_key(self) -> None:
+        """Pause reconnects and ask the user for a working API key."""
+        self.ui.write_log("ERR: API key invalid — please re-enter your key.")
+        self.ui.set_state("SLEEPING")
+        self.ui.prompt_reconfig()
+        while not self.ui._win._ready:
+            await asyncio.sleep(1)
+        print("[JARVIS] New API key saved — reconnecting...")
+        self._conn_backoff = 3
+
+    async def _handle_session_error(
+        self, e: BaseException, live_model: str, resumed_with: bool
+    ) -> bool:
+        """Classify a Live session failure and update retry/fallback state.
+
+        Returns True when the run loop should continue immediately (or after its
+        own sleep) instead of falling through to the default reconnect delay.
+        """
+        # Voluntary reconnect (voice change) — not an error. Rebuild the
+        # session immediately with no backoff and no scary logs.
+        if _is_reconnect_signal(e):
+            print("[JARVIS] Voluntary reconnect requested.")
+            if not _keep_context_of(e):
+                # A deliberate clean slate (voice change) — drop the
+                # handle so the next connect really does start empty.
+                self._resume_handle = None
+            self._conn_backoff = 0
+            return True
+
+        # A resumption handle the server will not accept — expired, or
+        # belonging to a session it has since dropped. Drop it once and let
+        # the next attempt start clean.
+        err_str = str(e)
+        err_low = err_str.lower()
+        if resumed_with and (
+            "resum" in err_low
+            or "handle" in err_low
+            or "INVALID_ARGUMENT" in err_str
+            or "NOT_FOUND" in err_str
+        ):
+            print("[JARVIS] 🔗 Resumption handle rejected — starting a fresh session")
+            self.ui.write_log("SYS: Could not restore the conversation — starting fresh.")
+            self._resume_handle = None
+            self._conn_backoff = 0
+            return True
+
+        print(f"[JARVIS] Error ({type(e).__name__}): {e}")
+        traceback.print_exc()
+
+        # Check key validity before config/model fallback so a refused key
+        # never cools models for six hours or strips live features.
+        if _gemini.is_key_error(err_str):
+            await self._prompt_invalid_key()
+            return True
+
+        # Drop optional preview-API config knobs before blaming the model:
+        # servers often report unsupported fields with "is not supported".
+        if self._enhanced_live and "proactiv" in err_low:
+            self._enhanced_live = False
+            self.ui.write_log(
+                "SYS: Proactive audio unavailable — reconnecting without it."
+            )
+            return True
+
+        if self._tuned_live and (
+            "INVALID_ARGUMENT" in err_str
+            or "Unknown name" in err_str
+            or "unexpected keyword" in err_str
+            or "realtime_input" in err_low
+            or "media_resolution" in err_low
+            or "thinking" in err_low
+        ):
+            self._tuned_live = False
+            print("[JARVIS] Live tuning rejected — reconnecting without it.")
+            return True
+
+        if self._enhanced_live and (
+            "INVALID_ARGUMENT" in err_str
+            or "Unknown name" in err_str
+            or "unexpected keyword" in err_str
+        ):
+            self._enhanced_live = False
+            self.ui.write_log(
+                "SYS: Proactive audio unavailable — reconnecting without it."
+            )
+            return True
+
+        # Out of quota, overloaded, or unavailable to this key — step down
+        # the ladder, or back off once every live model is resting.
+        reason = _gemini.note_live_failure(live_model, err_str)
+        if reason:
+            if _gemini.all_live_cooling():
+                cur = getattr(self, "_conn_backoff", 0)
+                delay = 60 if reason == "gone" else (15 if cur < 15 else min(cur * 2, 60))
+                self._conn_backoff = delay
+                self.ui.write_log(
+                    f"SYS: Every live model is rate-limited — retrying in {delay}s."
+                    if reason == "quota" else
+                    f"SYS: Every live model is currently unavailable — retrying in {delay}s."
+                )
+                await asyncio.sleep(delay)
+            else:
+                nxt = _gemini.live_model()
+                why = {
+                    "quota": "is out of quota",
+                    "unavailable": "is temporarily unavailable",
+                    "gone": "is unavailable to this key",
+                }.get(reason, "failed")
+                self.ui.write_log(
+                    f"SYS: Switching to {nxt.split('/')[-1]} — the previous "
+                    f"model {why}."
+                )
+                self._conn_backoff = 0
+            return True
+
+        if "API key not valid" in err_str or "1007" in err_str:
+            await self._prompt_invalid_key()
+            return True
+
+        # Network / timeout errors — log clearly and back off
+        is_net_err = any(k in err_str for k in (
+            "TimeoutError", "timed out", "getaddrinfo", "CancelledError",
+            "ConnectionRefusedError", "OSError", "Cannot connect",
+        ))
+        if is_net_err:
+            _conn_backoff = min(getattr(self, "_conn_backoff", 3) * 2, 60)
+            self._conn_backoff = _conn_backoff
+            self.ui.write_log(
+                f"NET: Connection failed — retrying in {_conn_backoff}s. "
+                "(a VPN may be required)"
+            )
+        else:
+            self._conn_backoff = 3
+        return False
 
 def _exit_process(code: int = 0) -> None:
     """End the process on purpose, after the atexit handlers.
