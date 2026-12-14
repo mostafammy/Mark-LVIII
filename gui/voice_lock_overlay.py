@@ -1,0 +1,456 @@
+"""gui/voice_lock_overlay.py — Voice Lock setup, enrollment, and control overlay."""
+
+from __future__ import annotations
+
+import threading
+
+from PyQt6.QtCore import Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import QFont
+from PyQt6.QtWidgets import (
+    QComboBox,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QProgressBar,
+    QPushButton,
+    QVBoxLayout,
+)
+
+from core.security.sensitivity import Sensitivity
+from gui.overlays import _HudOverlay, _framed
+from gui.style import btn_css, hud_font
+from gui.theme import C
+
+
+class VoiceLockOverlay(_HudOverlay):
+    """Floating modal for installing, enrolling, and configuring Voice Lock."""
+
+    _OW = 460
+    PROMPTS: tuple[str, str, str] = (
+        "Jarvis, check my schedule and open my workspace.",
+        "Jarvis, what is the weather like this afternoon?",
+        "Jarvis, remind me to call home at seven tonight.",
+    )
+
+    _progress = pyqtSignal(str)
+    _step_done = pyqtSignal(bool, str)
+    _install_done = pyqtSignal(bool, str)
+    closed = pyqtSignal()
+
+    def __init__(self, service, parent=None) -> None:
+        super().__init__(parent)
+        self._service = service
+        self._session = None
+        self._busy = False
+        self._installing = False
+        self._clear_armed = False
+
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setStyleSheet(f"""
+            VoiceLockOverlay {{
+                background: {C.BG};
+                border: 1px solid {C.BORDER_B};
+                border-radius: 0px;
+            }}
+        """)
+        self.setFixedWidth(self._OW)
+
+        self._progress.connect(self._on_progress)
+        self._step_done.connect(self._on_step_done)
+        self._install_done.connect(self._on_install_done)
+
+        self._meter_timer = QTimer(self)
+        self._meter_timer.setInterval(100)
+        self._meter_timer.timeout.connect(self._poll_meter)
+
+        self._build_ui()
+        self._refresh_ui()
+
+    def _build_ui(self) -> None:
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(20, 16, 20, 16)
+        lay.setSpacing(8)
+
+        hdr = QLabel("🔐  VOICE LOCK")
+        hdr.setFont(hud_font(12, QFont.Weight.Bold))
+        hdr.setStyleSheet(f"color: {C.PRI}; background: transparent;")
+        lay.addWidget(hdr)
+
+        sep = QFrame()
+        sep.setFrameShape(QFrame.Shape.HLine)
+        sep.setStyleSheet(f"color: {C.BORDER}; margin: 2px 0;")
+        lay.addWidget(sep)
+
+        # ── Status & Install ─────────────────────────────────────────────────
+        self._status_lbl = QLabel("")
+        self._status_lbl.setFont(hud_font(9, QFont.Weight.Bold))
+        self._status_lbl.setStyleSheet(f"color: {C.TEXT}; background: transparent;")
+        lay.addWidget(self._status_lbl)
+
+        self._install_btn = QPushButton("INSTALL & DOWNLOAD (~25 MB)")
+        self._install_btn.setFixedHeight(32)
+        self._install_btn.setFont(hud_font(9, QFont.Weight.Bold))
+        self._install_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._install_btn.setStyleSheet(btn_css("primary", align="center"))
+        self._install_btn.clicked.connect(self._start_install)
+        lay.addWidget(self._install_btn)
+
+        # ── Toggle & Sensitivity ─────────────────────────────────────────────
+        ctrl_row = QHBoxLayout()
+        ctrl_row.setSpacing(8)
+
+        self._toggle_btn = QPushButton("VOICE LOCK: OFF")
+        self._toggle_btn.setFixedHeight(32)
+        self._toggle_btn.setFont(hud_font(9, QFont.Weight.Bold))
+        self._toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._toggle_btn.clicked.connect(self._toggle_enabled)
+        ctrl_row.addWidget(self._toggle_btn, 1)
+
+        sens_cap = QLabel("SENSITIVITY")
+        sens_cap.setFont(hud_font(8))
+        sens_cap.setStyleSheet(f"color: {C.TEXT_DIM}; background: transparent;")
+        ctrl_row.addWidget(sens_cap)
+
+        self._sens_combo = QComboBox()
+        self._sens_combo.addItems(["Standard", "Balanced", "Strict"])
+        self._sens_combo.setFixedHeight(32)
+        self._sens_combo.setFont(hud_font(9))
+        self._sens_combo.setStyleSheet(
+            f"QComboBox {{ background: {C.DARK}; color: {C.TEXT}; "
+            f"border: 1px solid {C.BORDER}; border-radius: 0px; padding: 4px 10px; }}"
+            f"QComboBox:hover {{ border-color: {C.BORDER_B}; }}"
+            f"QComboBox QAbstractItemView {{ background: {C.DARK}; color: {C.TEXT}; "
+            f"selection-background-color: {C.PRI_GHO}; border: 1px solid {C.BORDER}; }}"
+        )
+        self._sens_combo.currentTextChanged.connect(self._on_sensitivity_changed)
+        ctrl_row.addWidget(self._sens_combo)
+        lay.addLayout(ctrl_row)
+
+        sep2 = QFrame()
+        sep2.setFrameShape(QFrame.Shape.HLine)
+        sep2.setStyleSheet(f"color: {C.BORDER}; margin: 2px 0;")
+        lay.addWidget(sep2)
+
+        # ── Enrollment panel ─────────────────────────────────────────────────
+        enroll_box = QFrame()
+        enroll_box.setStyleSheet(
+            f"QFrame {{ background: {C.PANEL}; border: 1px solid {C.BORDER}; }}"
+        )
+        elay = QVBoxLayout(enroll_box)
+        elay.setContentsMargins(12, 10, 12, 10)
+        elay.setSpacing(6)
+
+        hdr_row = QHBoxLayout()
+        hdr_row.setSpacing(6)
+        enroll_title = QLabel("VOICE ENROLLMENT")
+        enroll_title.setFont(hud_font(8, QFont.Weight.Bold))
+        enroll_title.setStyleSheet(f"color: {C.PRI}; border: none; background: transparent;")
+        hdr_row.addWidget(enroll_title)
+        hdr_row.addStretch()
+
+        self._step_lbl = QLabel("STEP 1/3")
+        self._step_lbl.setFont(hud_font(8, QFont.Weight.Bold))
+        self._step_lbl.setStyleSheet(f"color: {C.TEXT_DIM}; border: none; background: transparent;")
+        hdr_row.addWidget(self._step_lbl)
+        elay.addLayout(hdr_row)
+
+        self._prompt_lbl = QLabel(f'"{self.PROMPTS[0]}"')
+        self._prompt_lbl.setWordWrap(True)
+        self._prompt_lbl.setFont(hud_font(10))
+        self._prompt_lbl.setStyleSheet(
+            f"color: {C.WHITE}; border: none; background: transparent; padding: 4px 0;"
+        )
+        elay.addWidget(self._prompt_lbl)
+
+        self._meter = QProgressBar()
+        self._meter.setRange(0, 100)
+        self._meter.setValue(0)
+        self._meter.setTextVisible(False)
+        self._meter.setFixedHeight(8)
+        self._meter.setStyleSheet(
+            f"QProgressBar {{ background: {C.DARK}; border: 1px solid {C.BORDER}; border-radius: 0px; }}"
+            f"QProgressBar::chunk {{ background: {C.PRI}; }}"
+        )
+        elay.addWidget(self._meter)
+
+        ebtns = QHBoxLayout()
+        ebtns.setSpacing(6)
+
+        self._record_btn = QPushButton("RECORD")
+        self._record_btn.setFixedHeight(30)
+        self._record_btn.setFont(hud_font(8, QFont.Weight.Bold))
+        self._record_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._record_btn.setStyleSheet(btn_css("primary", align="center"))
+        self._record_btn.clicked.connect(self._on_record)
+        ebtns.addWidget(self._record_btn, 1)
+
+        self._retry_btn = QPushButton("RETRY")
+        self._retry_btn.setFixedHeight(30)
+        self._retry_btn.setFont(hud_font(8, QFont.Weight.Bold))
+        self._retry_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._retry_btn.setStyleSheet(btn_css("dim", align="center"))
+        self._retry_btn.clicked.connect(self._on_retry)
+        ebtns.addWidget(self._retry_btn)
+
+        self._cancel_btn = QPushButton("CANCEL")
+        self._cancel_btn.setFixedHeight(30)
+        self._cancel_btn.setFont(hud_font(8, QFont.Weight.Bold))
+        self._cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._cancel_btn.setStyleSheet(btn_css("dim", align="center"))
+        self._cancel_btn.clicked.connect(self._on_cancel)
+        ebtns.addWidget(self._cancel_btn)
+
+        elay.addLayout(ebtns)
+        lay.addWidget(enroll_box)
+
+        # ── Feedback ─────────────────────────────────────────────────────────
+        self._feedback_lbl = QLabel("")
+        self._feedback_lbl.setWordWrap(True)
+        self._feedback_lbl.setFont(hud_font(8))
+        self._feedback_lbl.setStyleSheet(f"color: {C.TEXT_DIM}; background: transparent;")
+        lay.addWidget(self._feedback_lbl)
+
+        lay.addStretch(1)
+
+        # ── Bottom row: Clear + Close ────────────────────────────────────────
+        bottom = QHBoxLayout()
+        bottom.setSpacing(8)
+
+        self._clear_btn = QPushButton("CLEAR VOICEPRINT")
+        self._clear_btn.setFixedHeight(34)
+        self._clear_btn.setFont(hud_font(9, QFont.Weight.Bold))
+        self._clear_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._clear_btn.clicked.connect(self._on_clear_clicked)
+        bottom.addWidget(self._clear_btn, 1)
+
+        self._close_btn = QPushButton("CLOSE")
+        self._close_btn.setFixedHeight(34)
+        self._close_btn.setFont(hud_font(9))
+        self._close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._close_btn.setStyleSheet(btn_css("dim", align="center"))
+        self._close_btn.clicked.connect(self._do_close)
+        bottom.addWidget(self._close_btn)
+
+        lay.addLayout(bottom)
+
+    def _set_feedback(self, text: str, color: str | None = None) -> None:
+        self._feedback_lbl.setText(text)
+        self._feedback_lbl.setStyleSheet(
+            f"color: {color or C.TEXT_DIM}; background: transparent;"
+        )
+
+    def _refresh_ui(self) -> None:
+        st = self._service.status()
+        ready = bool(st.get("ready"))
+        enrolled = bool(st.get("enrolled"))
+        enabled = bool(st.get("enabled"))
+        sens = str(st.get("sensitivity") or "balanced").lower()
+
+        if not ready:
+            self._status_lbl.setText("STATUS: NOT INSTALLED")
+            self._status_lbl.setStyleSheet(f"color: {C.ACC}; background: transparent;")
+        elif not enrolled:
+            self._status_lbl.setText("STATUS: NOT ENROLLED")
+            self._status_lbl.setStyleSheet(f"color: {C.AMB}; background: transparent;")
+        elif enabled:
+            self._status_lbl.setText("STATUS: ON")
+            self._status_lbl.setStyleSheet(f"color: {C.GREEN}; background: transparent;")
+        else:
+            self._status_lbl.setText("STATUS: OFF")
+            self._status_lbl.setStyleSheet(f"color: {C.TEXT_MED}; background: transparent;")
+
+        self._install_btn.setVisible(not ready)
+        self._install_btn.setEnabled((not ready) and (not self._installing))
+
+        self._toggle_btn.setEnabled(ready and enrolled and (not self._busy))
+        self._toggle_btn.setText("VOICE LOCK: ON" if enabled else "VOICE LOCK: OFF")
+        self._toggle_btn.setStyleSheet(btn_css("on" if enabled else "off", align="center"))
+
+        sens_map = {"standard": 0, "balanced": 1, "strict": 2}
+        self._sens_combo.blockSignals(True)
+        self._sens_combo.setCurrentIndex(sens_map.get(sens, 1))
+        self._sens_combo.blockSignals(False)
+
+        step = self._session.step if self._session is not None else 0
+        prompt_idx = min(max(int(step), 0), len(self.PROMPTS) - 1)
+        self._step_lbl.setText(f"STEP {min(step + 1, 3)}/3")
+        self._prompt_lbl.setText(f'"{self.PROMPTS[prompt_idx]}"')
+
+        self._record_btn.setEnabled(ready and (not self._busy) and (not self._installing))
+        self._retry_btn.setEnabled(
+            self._session is not None and (not self._busy) and self._session.step > 0
+        )
+        self._cancel_btn.setEnabled(self._session is not None)
+
+        if not enrolled:
+            self._clear_armed = False
+        self._clear_btn.setEnabled(enrolled and (not self._busy) and (not self._installing))
+        self._apply_clear_btn_style()
+
+    def _apply_clear_btn_style(self) -> None:
+        if self._clear_armed:
+            self._clear_btn.setText("CONFIRM CLEAR")
+            self._clear_btn.setStyleSheet(
+                f"QPushButton {{ background: {C.PANEL2}; color: {C.RED}; "
+                f"border: 1px solid {C.RED}; border-radius: 0px; padding: 0 6px; }}"
+                f"QPushButton:hover {{ color: {C.WHITE}; border-color: {C.RED}; }}"
+                f"QPushButton:disabled {{ color: {C.TEXT_DIM}; border-color: {C.BORDER}; }}"
+            )
+        else:
+            self._clear_btn.setText("CLEAR VOICEPRINT")
+            self._clear_btn.setStyleSheet(btn_css("dim", align="center"))
+
+    # ── Install & download ───────────────────────────────────────────────────
+
+    def _start_install(self) -> None:
+        if self._installing:
+            return
+        self._installing = True
+        self._install_btn.setEnabled(False)
+        self._set_feedback("Installing sherpa-onnx & downloading speaker model (~25 MB)...", C.PRI)
+
+        def work() -> None:
+            from core.security import speaker_engine
+
+            ok, msg = speaker_engine.install_and_download(
+                logger=lambda m: self._progress.emit(str(m)),
+                notify=lambda m: self._progress.emit(str(m)),
+            )
+            self._install_done.emit(bool(ok), str(msg))
+
+        threading.Thread(target=work, daemon=True, name="voice-lock-install").start()
+
+    def _on_progress(self, msg: str) -> None:
+        self._set_feedback(msg, C.PRI)
+
+    def _on_install_done(self, ok: bool, msg: str) -> None:
+        self._installing = False
+        self._set_feedback(msg, C.GREEN if ok else C.RED)
+        self._refresh_ui()
+
+    # ── Toggle & sensitivity ─────────────────────────────────────────────────
+
+    def _toggle_enabled(self) -> None:
+        st = self._service.status()
+        if not (st.get("ready") and st.get("enrolled")):
+            return
+        self._service.set_enabled(not bool(st.get("enabled")))
+        self._refresh_ui()
+
+    def _on_sensitivity_changed(self, label: str) -> None:
+        sens = Sensitivity.parse(label)
+        self._service.set_sensitivity(sens)
+        self._set_feedback(f"Sensitivity set to {label}.", C.TEXT_MED)
+
+    # ── Enrollment ───────────────────────────────────────────────────────────
+
+    def _on_record(self) -> None:
+        if self._busy or self._installing:
+            return
+        if self._session is None:
+            self._session = self._service.begin_enrollment()
+            self._meter_timer.start()
+
+        session = self._session
+        self._busy = True
+        self._refresh_ui()
+        step_num = min(session.step + 1, len(self.PROMPTS))
+        self._set_feedback(f"Listening for phrase {step_num}/3 — speak clearly...", C.PRI)
+
+        def work() -> None:
+            ok, msg = session.capture_step()
+            if ok and session.step >= len(self.PROMPTS):
+                self._progress.emit("Finalizing voiceprint...")
+                ok, msg = session.finish()
+            self._step_done.emit(bool(ok), str(msg))
+
+        threading.Thread(target=work, daemon=True, name="voice-lock-enroll").start()
+
+    def _on_step_done(self, ok: bool, msg: str) -> None:
+        self._busy = False
+        if self._session is None:
+            self._meter_timer.stop()
+            self._meter.setValue(0)
+            self._refresh_ui()
+            return
+
+        if ok and self._session.step >= len(self.PROMPTS):
+            self._meter_timer.stop()
+            self._meter.setValue(0)
+            self._session = None
+            self._set_feedback(msg, C.GREEN)
+        elif ok:
+            self._set_feedback(f"{msg} Read the next phrase and click RECORD.", C.GREEN)
+        else:
+            self._set_feedback(msg, C.RED)
+        self._refresh_ui()
+
+    def _on_retry(self) -> None:
+        if self._session is None or self._busy:
+            return
+        self._session.retry_step()
+        self._set_feedback("Ready to re-record this phrase.", C.TEXT_MED)
+        self._refresh_ui()
+
+    def _on_cancel(self) -> None:
+        self._cancel_enrollment()
+        self._set_feedback("Enrollment cancelled.", C.TEXT_DIM)
+        self._refresh_ui()
+
+    def _poll_meter(self) -> None:
+        if self._session is None:
+            self._meter_timer.stop()
+            self._meter.setValue(0)
+            return
+        try:
+            lvl = float(self._session.level())
+        except Exception:
+            lvl = 0.0
+        pct = int(round(max(0.0, min(1.0, lvl)) * 100))
+        self._meter.setValue(pct)
+
+    def _cancel_enrollment(self) -> None:
+        self._meter_timer.stop()
+        self._meter.setValue(0)
+        self._busy = False
+        session = self._session
+        self._session = None
+        if session is not None:
+            try:
+                session.cancel()
+            except Exception:
+                pass
+
+    # ── Clear voiceprint ─────────────────────────────────────────────────────
+
+    def _on_clear_clicked(self) -> None:
+        if not self._clear_armed:
+            self._clear_armed = True
+            self._apply_clear_btn_style()
+            self._set_feedback("Click CONFIRM CLEAR again to remove your voiceprint.", C.AMB)
+            return
+        self._clear_armed = False
+        self._service.clear_profile()
+        self._set_feedback("Voiceprint cleared.", C.TEXT_MED)
+        self._refresh_ui()
+
+    # ── Close / hide teardown ────────────────────────────────────────────────
+
+    def _do_close(self) -> None:
+        self._cancel_enrollment()
+        was_visible = self.isVisible()
+        self.hide()
+        if not was_visible:
+            self.closed.emit()
+
+    def hideEvent(self, e) -> None:
+        self._cancel_enrollment()
+        super().hideEvent(e)
+        self.closed.emit()
+
+    def closeEvent(self, e) -> None:
+        self._cancel_enrollment()
+        super().closeEvent(e)
+
+
+_framed(VoiceLockOverlay)

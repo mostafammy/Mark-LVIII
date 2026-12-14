@@ -110,6 +110,7 @@ class MainWindow(QMainWindow):
     _video_open_sig  = pyqtSignal(str, str, bool, str)  # video, title, muted, audio
     _image_open_sig  = pyqtSignal(str, str)   # still picture on the HUD: path, title
     _wake_btns_sig   = pyqtSignal()          # wake state resolved off-thread
+    _voice_lock_btn_sig = pyqtSignal()      # Voice Lock service attached / refreshed
     _video_close_sig = pyqtSignal()
     _video_mute_sig  = pyqtSignal(bool)
     _video_seek_sig  = pyqtSignal(float, bool)          # seconds, relative
@@ -159,10 +160,12 @@ class MainWindow(QMainWindow):
         self.on_push_to_talk   = None   # callable: (enable: bool) -> str scope
         self.ptt_hold          = None   # callable: (held: bool) -> None — windowed chord
         self.wake_get_state    = None   # callable: () -> dict {enabled, awake, ready}
+        self.voice_lock        = None   # VoiceLockService, set by JarvisLive
         self._muted            = False
         self._current_file: str | None = None
         self._remote_overlay: RemoteKeyOverlay | None = None
         self._customize_overlay: CustomizeOverlay | None = None
+        self._voice_lock_overlay = None
 
         # Mark 58: the window's ground is painted (gui/look.HudRoot) and
         # every panel on it is transparent, so the whole window is one scene.
@@ -421,6 +424,7 @@ class MainWindow(QMainWindow):
         self._cam_stream_sig.connect(self._on_cam_stream)
         self._cam_frame_sig.connect(self._on_cam_frame)
         self._wake_btns_sig.connect(self._refresh_wake_btns)
+        self._voice_lock_btn_sig.connect(self._refresh_voice_lock_btn)
         self._video_open_sig.connect(self._on_video_open)
         self._image_open_sig.connect(self._on_image_open)
         self._video_close_sig.connect(self._on_video_close)
@@ -1744,6 +1748,10 @@ class MainWindow(QMainWindow):
         self._ptt_btn.clicked.connect(self._toggle_ptt)
         self._refresh_talk_btns()
 
+        self._voice_lock_btn = _row(QPushButton())
+        self._voice_lock_btn.clicked.connect(self._open_voice_lock)
+        self._refresh_voice_lock_btn()
+
         self._hud_btn = _row(QPushButton())
         self._hud_btn.clicked.connect(self._toggle_hud_style)
         self._refresh_hud_btn()
@@ -1828,6 +1836,7 @@ class MainWindow(QMainWindow):
             self._close_popups()
             self._close_setup()
             self._refresh_wake_btns()   # cheap now: the state was warmed at boot
+            self._refresh_voice_lock_btn()
             self._position_ctrl_drawer()
             self._ctrl_drawer.show()
             self._ctrl_drawer.raise_()
@@ -2768,6 +2777,28 @@ class MainWindow(QMainWindow):
             "while you are not holding it." if ptt
             else "Hold a key to talk instead of streaming the mic continuously.")
 
+    def _refresh_voice_lock_btn(self):
+        """Repaint the Voice Lock drawer button without importing sherpa_onnx."""
+        if not hasattr(self, "_voice_lock_btn"):
+            return
+        if self.voice_lock is None:
+            self._voice_lock_btn.setText("🔐  VOICE LOCK: SET UP")
+            self._voice_lock_btn.setStyleSheet(self._BTN_DIM)
+            return
+        try:
+            st = self.voice_lock.status()
+        except Exception:
+            st = {}
+        if st.get("enabled"):
+            self._voice_lock_btn.setText("🔐  VOICE LOCK: ON")
+            self._voice_lock_btn.setStyleSheet(btn_css("on"))
+        elif st.get("ready") and st.get("enrolled"):
+            self._voice_lock_btn.setText("🔐  VOICE LOCK: OFF")
+            self._voice_lock_btn.setStyleSheet(btn_css("off"))
+        else:
+            self._voice_lock_btn.setText("🔐  VOICE LOCK: SET UP")
+            self._voice_lock_btn.setStyleSheet(self._BTN_DIM)
+
     def _refresh_hud_btn(self):
         from memory.config_manager import get_hud_style
         style = get_hud_style()
@@ -2988,7 +3019,8 @@ class MainWindow(QMainWindow):
     # ── Pop-ups: one at a time, always inside the window ─────────────────────
     _POPUP_TYPES = ("SetupOverlay", "CustomizeOverlay", "PluginManagerOverlay",
                     "AudioDeviceOverlay", "MemoryOverlay", "PluginSettingsOverlay",
-                    "RemoteKeyOverlay", "ProvidersOverlay", "AppearanceOverlay")
+                    "RemoteKeyOverlay", "ProvidersOverlay", "AppearanceOverlay",
+                    "VoiceLockOverlay")
 
     def _popups(self) -> list:
         cw = self.centralWidget()
@@ -3055,6 +3087,21 @@ class MainWindow(QMainWindow):
         self._log.append_log("SYS: Audio devices updated.")
         if self.on_audio_device_change:
             self.on_audio_device_change()
+
+    # ── Voice Lock ───────────────────────────────────────────────────────────
+
+    def _open_voice_lock(self):
+        if self.voice_lock is None:
+            self._log.append_log(
+                "SYS: Voice Lock is still initialising — please try again in a moment."
+            )
+            return
+        from gui.voice_lock_overlay import VoiceLockOverlay
+
+        ov = VoiceLockOverlay(self.voice_lock, parent=self.centralWidget())
+        ov.closed.connect(self._refresh_voice_lock_btn)
+        self._show_popup(ov, ov._OW, 560)
+        self._voice_lock_overlay = ov       # keep a reference so it isn't GC'd
 
     # ── Engine & providers ───────────────────────────────────────────────────
 

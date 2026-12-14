@@ -208,6 +208,15 @@ class JarvisUI:
     def wake_get_state(self, cb):
         self._win.wake_get_state = cb
 
+    @property
+    def voice_lock(self):
+        return self._win.voice_lock
+
+    @voice_lock.setter
+    def voice_lock(self, svc):
+        self._win.voice_lock = svc
+        self._win._voice_lock_btn_sig.emit()
+
     def set_audio_level(self, level: float) -> None:
         """Thread-safe: feed a 0.0–1.0 live audio level to the HUD waveform.
         Called from the audio threads; a plain float store is atomic under the
