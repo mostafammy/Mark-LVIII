@@ -2542,6 +2542,8 @@ class JarvisLive:
                 self._phone_active = False
                 continue
             self._phone_active = True   # phone is streaming — silence PC mic
+            if inputlock.held():
+                continue
             with self._speaking_lock:
                 speaking = self._is_speaking
             if not speaking and not self.ui.muted:
