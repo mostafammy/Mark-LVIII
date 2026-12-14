@@ -52,7 +52,9 @@ import os
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
+from typing import Iterator
 
 import numpy as np
 
@@ -624,3 +626,36 @@ def in_use_by() -> str:
     except Exception:
         found = []
     return found[0] if found else ""
+
+
+# ── foreground camera reservation ────────────────────────────────────────────
+
+_reserve_count = 0
+_yield_evt = threading.Event()
+
+
+@contextmanager
+def reserve_camera(owner: str) -> Iterator[None]:
+    """Claim the webcam for foreground use, signaling background watchers to yield."""
+    global _reserve_count
+    with _lock:
+        _reserve_count += 1
+        _yield_evt.set()
+    try:
+        yield
+    finally:
+        with _lock:
+            _reserve_count = max(0, _reserve_count - 1)
+            if _reserve_count == 0:
+                _yield_evt.clear()
+
+
+def camera_reserved() -> bool:
+    """True while any foreground caller holds a camera reservation."""
+    with _lock:
+        return _reserve_count > 0
+
+
+def yield_requested() -> threading.Event:
+    """Shared event set whenever foreground code needs background watchers to release."""
+    return _yield_evt

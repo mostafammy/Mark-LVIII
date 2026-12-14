@@ -159,18 +159,24 @@ def _capture_camera() -> tuple[bytes, str]:
     if not _CV2:
         raise RuntimeError("OpenCV (cv2) is not installed. Run: pip install opencv-python")
 
-    index   = _get_camera_index()
-    backend = _cv2_backend()
-    cap     = cv2.VideoCapture(index, backend)
+    import time
+    from core import cameras
 
-    if not cap.isOpened():
-        raise RuntimeError(f"Camera index {index} could not be opened.")
+    with cameras.reserve_camera("vision"):
+        time.sleep(0.3)
+        index   = _get_camera_index()
+        backend = _cv2_backend()
+        cap     = cv2.VideoCapture(index, backend)
+        try:
+            if not cap.isOpened():
+                raise RuntimeError(f"Camera index {index} could not be opened.")
 
-    for _ in range(10):
-        cap.read()
+            for _ in range(10):
+                cap.read()
 
-    ret, frame = cap.read()
-    cap.release()
+            ret, frame = cap.read()
+        finally:
+            cap.release()
 
     if not ret or frame is None:
         raise RuntimeError("Camera returned no frame.")
