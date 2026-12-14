@@ -68,7 +68,9 @@ Helper modules may live beside it with a leading underscore
 
 A new plugin is **enabled automatically** the moment its file exists — nothing
 needs to be registered or switched on. Never edit `config/api_keys.json` to
-"enable" one; that file holds the user's API keys and settings.
+"enable" one; that file holds the user's API keys and settings. Owner biometric
+profiles live in `config/owner_*.json` via `core.security.profile_store`, never
+in `config/api_keys.json`.
 
 ## Asking a model for something
 

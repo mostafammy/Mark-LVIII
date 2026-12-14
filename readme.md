@@ -163,6 +163,24 @@ you.
 * The models Face Lock, Gesture Control and Holo Desk see with ship in `models/`,
   so a plugin is only its `.py` files.
 
+### 🔐 Owner Security: Face Lock + Voice Lock
+
+* **Face Lock** (`plugins/face_lock.py`) unlocks JARVIS when it sees your face and
+  auto-locks when you step away or another person is alone in view (pausing
+  auto-lock if the camera is unavailable, or after a PIN unlock until you are seen
+  again). Set an **UNLOCK PIN** in Setup first — without one, Face Lock stays
+  unlocked at startup. Enrollment (5 camera samples), deleting your profile,
+  sensitivity (`Standard` / `Balanced` / `Strict`), and disabling lock/auto-lock
+  live strictly in **Plugin Settings → FACE LOCK**; voice commands can only lock
+  now, check status, or turn auto-lock on.
+* **Voice Lock** (**CONTROLS → VOICE LOCK**) installs a local WeSpeaker ONNX
+  speaker model into `models/voice/`, enrolls 3 spoken prompts, and gates live
+  microphone audio so only the owner's voice reaches the assistant (including
+  single-utterance wake-word commands).
+* Biometric profiles are stored locally (`0600`, git-ignored) in
+  `config/owner_face.json` and `config/owner_voice.json`, separate from
+  `config/api_keys.json`.
+
 ### 🩹 Fixes
 
 * **The secret files were never actually ignored by git.** Six `.gitignore` rules
