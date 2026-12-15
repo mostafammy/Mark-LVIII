@@ -285,5 +285,87 @@ class VoicePreviewTests(unittest.TestCase):
         self.assertEqual(opened_devices, [7, None])
 
 
+class CustomizeOverlayVoicePreviewTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        from PyQt6.QtWidgets import QApplication
+        cls._app = QApplication.instance() or QApplication([])
+
+    def test_customize_overlay_voice_pick_triggers_preview_not_save(self) -> None:
+        from gui.overlays import CustomizeOverlay
+        from memory import config_manager
+
+        before_voice = config_manager.get_voice()
+        ov = CustomizeOverlay("Friday", "", "#00d4ff", "Charon")
+        previews: list[tuple[str, str]] = []
+        stops: list[bool] = []
+        saved_emits: list[tuple[str, str, str, str]] = []
+
+        ov.on_voice_preview = lambda v, a: previews.append((v, a))
+        ov.on_voice_preview_stop = lambda: stops.append(True)
+        ov.saved.connect(lambda *args: saved_emits.append(args))
+
+        ov._voice_btns["Puck"].click()
+
+        self.assertEqual(previews, [("Puck", "Friday")])
+        self.assertEqual(stops, [])
+        self.assertEqual(saved_emits, [])
+        self.assertEqual(config_manager.get_voice(), before_voice)
+        ov.deleteLater()
+
+    def test_customize_overlay_cancel_save_and_hide_stop_preview(self) -> None:
+        from gui.overlays import CustomizeOverlay
+
+        ov = CustomizeOverlay("JARVIS", "", "#00d4ff", "Charon")
+        stops: list[bool] = []
+        ov.on_voice_preview_stop = lambda: stops.append(True)
+
+        ov.show()
+        ov._cancel()
+        self.assertGreaterEqual(len(stops), 1)
+
+        stops.clear()
+        ov.show()
+        ov._save()
+        self.assertGreaterEqual(len(stops), 1)
+
+        stops.clear()
+        ov.show()
+        ov.hide()
+        self.assertGreaterEqual(len(stops), 1)
+        ov.deleteLater()
+
+    def test_main_window_open_customize_wires_voice_preview(self) -> None:
+        from gui import window as gui_window
+        from core import voice_preview
+
+        fake_win = gui_window.MainWindow.__new__(gui_window.MainWindow)
+        fake_win._customize_overlay = None
+        fake_win.centralWidget = lambda: None
+        fake_win._preview_ui_color = lambda hx: None
+        fake_win._apply_name_update = lambda *a: None
+        fake_win._show_popup = lambda ov, w, h: None
+        emitted_logs: list[str] = []
+        fake_win._log_sig = SimpleNamespace(emit=emitted_logs.append)
+
+        with patch.object(gui_window, "_read_full_config", return_value={}):
+            fake_win._open_customize()
+
+        ov = fake_win._customize_overlay
+        self.assertIsNotNone(ov.on_voice_preview)
+        self.assertIs(ov.on_voice_preview_stop, voice_preview.stop_preview)
+
+        with patch.object(voice_preview, "preview_voice") as preview_mock:
+            ov._name_input.setText("Friday")
+            ov._voice_btns["Aoede"].click()
+
+        preview_mock.assert_called_once()
+        args, kwargs = preview_mock.call_args
+        self.assertEqual(args, ("Aoede", "Friday"))
+        kwargs["on_error"]("TTS unavailable")
+        self.assertEqual(emitted_logs, ["SYS: TTS unavailable"])
+        ov.deleteLater()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

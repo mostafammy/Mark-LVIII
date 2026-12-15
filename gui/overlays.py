@@ -384,7 +384,9 @@ class CustomizeOverlay(QWidget):
 
         self._initial_color = (ui_color or DEFAULT_UI_COLOR).strip().lower()
         self._sel_color     = self._initial_color
-        self.on_preview     = None   # callable(hex) — live preview; MainWindow wires it
+        self.on_preview            = None   # callable(hex) — live preview; MainWindow wires it
+        self.on_voice_preview      = None   # callable(voice, assistant_name) — sample audio preview
+        self.on_voice_preview_stop = None   # callable() — stop sample audio preview
 
         self._wheel = HueWheel(self._sel_color)
         wheel_row = QHBoxLayout()
@@ -437,6 +439,12 @@ class CustomizeOverlay(QWidget):
     def _on_voice_pick(self, name: str):
         self._sel_voice = name
         self._refresh_voice_btns()
+        if self.on_voice_preview:
+            self.on_voice_preview(name, self._name_input.text().strip())
+
+    def _stop_voice_preview(self):
+        if self.on_voice_preview_stop:
+            self.on_voice_preview_stop()
 
     def _refresh_voice_btns(self):
         """Highlight the selected voice pill; dim the rest."""
@@ -488,16 +496,22 @@ class CustomizeOverlay(QWidget):
             self._set_color(t, update_wheel=True, preview=True)
 
     def _cancel(self):
+        self._stop_voice_preview()
         # If a preview was applied, revert to the colour from launch
         if self.on_preview and self._sel_color != self._initial_color:
             self.on_preview(self._initial_color)
         self.hide()
 
     def _save(self):
+        self._stop_voice_preview()
         name = self._name_input.text().strip() or "JARVIS"
         user = self._user_input.text().strip()
         self.saved.emit(name, user, self._sel_color or DEFAULT_UI_COLOR, self._sel_voice)
         self.hide()
+
+    def hideEvent(self, event):
+        self._stop_voice_preview()
+        super().hideEvent(event)
 
 
 class PluginManagerOverlay(QWidget):
@@ -1621,9 +1635,25 @@ class PluginSettingsOverlay(QWidget):
                 out[key] = w.text().strip()
         return out
 
-    def _save_ns(self, ns: str):
+    def _save_ns(self, ns: str, *, run_hook: bool = True):
         from memory.config_manager import save_plugin_config
-        save_plugin_config(ns, self._gather(ns))
+        values = self._gather(ns)
+        save_plugin_config(ns, values)
+        if not run_hook:
+            return
+        sec = next((s for s in self._sections
+                    if (s.get("namespace") or s.get("plugin")) == ns), None)
+        on_save = sec.get("on_save") if isinstance(sec, dict) else None
+        if callable(on_save):
+            try:
+                updates = on_save(values)
+            except Exception:
+                updates = None
+            if isinstance(updates, dict):
+                for key, val in updates.items():
+                    w = self._widgets.get((ns, key))
+                    if w is not None and self._types.get((ns, key)) == "toggle":
+                        w.setChecked(bool(val))
 
     def _save_all(self):
         for sec in self._sections:
@@ -1643,7 +1673,7 @@ class PluginSettingsOverlay(QWidget):
         run_fn = (sec.get("action") or {}).get("run")
         if not callable(run_fn):
             return
-        self._save_ns(ns)                 # persist what the user typed before testing
+        self._save_ns(ns, run_hook=False)  # persist what the user typed before testing
         values = self._gather(ns)
         lbl = self._status_labels.get(ns)
         if lbl:

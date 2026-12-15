@@ -2955,6 +2955,11 @@ class MainWindow(QMainWindow):
             parent=cw,
         )
         ov.on_preview = self._preview_ui_color
+        from core import voice_preview as _voice_preview
+        ov.on_voice_preview = lambda v, a: _voice_preview.preview_voice(
+            v, a, on_error=lambda msg: self._log_sig.emit(f"SYS: {msg}")
+        )
+        ov.on_voice_preview_stop = _voice_preview.stop_preview
         ov.saved.connect(self._apply_name_update)
         self._show_popup(ov, CustomizeOverlay._OW, CustomizeOverlay._OH)
         self._customize_overlay = ov
