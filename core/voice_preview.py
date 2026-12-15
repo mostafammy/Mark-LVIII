@@ -14,10 +14,11 @@ from core import audio_devices, gemini
 from memory.config_manager import get_output_device
 
 _MAX_CACHE = 20
-_CHUNK_FRAMES = 2400  # ~100 ms at 24 kHz so cancellation responds promptly
+_CHUNK_SECONDS = 0.05  # ~50 ms chunks so cancellation responds promptly
 _RATE_RE = re.compile(r"rate=(\d+)", re.I)
 
 _lock = threading.Lock()
+_play_lock = threading.Lock()
 _gen = 0
 _active_stop: threading.Event | None = None
 _cache: dict[tuple[str, str], tuple[np.ndarray, int]] = {}
@@ -31,39 +32,73 @@ def sample_text(voice: str, assistant_name: str = "") -> str:
     return f"Hello. This is {voice}, ready when you are."
 
 
+def _pcm16_to_float(raw: bytes) -> np.ndarray:
+    if len(raw) % 2:
+        raw = raw[:-1]
+    if not raw:
+        return np.zeros(0, dtype=np.float32)
+    return np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+
+
+def _decode_wav_frames(frames: bytes, width: int) -> np.ndarray:
+    if width == 2:
+        return _pcm16_to_float(frames)
+    if width == 3:
+        usable = len(frames) - (len(frames) % 3)
+        if usable <= 0:
+            return np.zeros(0, dtype=np.float32)
+        packed = np.frombuffer(frames[:usable], dtype=np.uint8).reshape(-1, 3)
+        padded = np.zeros((packed.shape[0], 4), dtype=np.uint8)
+        padded[:, 1:] = packed
+        return padded.view("<i4").reshape(-1).astype(np.float32) / 2147483648.0
+    if width == 4:
+        usable = len(frames) - (len(frames) % 4)
+        return np.frombuffer(frames[:usable], dtype="<i4").astype(np.float32) / 2147483648.0
+    if width == 1:
+        return (np.frombuffer(frames, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
+    raise ValueError(f"Unsupported WAV sample width: {width}")
+
+
+def _decode_with_pyav(data: bytes) -> tuple[np.ndarray, int]:
+    import av
+
+    chunks: list[np.ndarray] = []
+    with av.open(io.BytesIO(data)) as container:
+        audio_streams = container.streams.audio
+        if not audio_streams:
+            raise ValueError("Audio payload contains no audio stream")
+        rate = int(getattr(audio_streams[0], "rate", 0) or 24000)
+        resampler = av.AudioResampler(format="flt", layout="mono", rate=rate)
+        for frame in container.decode(audio=0):
+            for res in resampler.resample(frame):
+                chunks.append(res.to_ndarray().reshape(-1))
+        for res in resampler.resample(None):
+            chunks.append(res.to_ndarray().reshape(-1))
+    if not chunks:
+        return np.zeros(0, dtype=np.float32), rate
+    return np.concatenate(chunks).astype(np.float32, copy=False), rate
+
+
 def decode_audio(data: bytes, mime_type: str = "audio/wav") -> tuple[np.ndarray, int]:
     """Decode WAV, raw L16/PCM, or compressed audio bytes to mono float32 PCM."""
     low = (mime_type or "").lower()
-    if "wav" in low or data[:4] == b"RIFF":
+    if data[:4] == b"RIFF":
         with wave.open(io.BytesIO(data), "rb") as wf:
             rate = wf.getframerate()
             channels = wf.getnchannels()
             width = wf.getsampwidth()
             frames = wf.readframes(wf.getnframes())
-        if width == 2:
-            arr = np.frombuffer(frames, dtype="<i2").astype(np.float32) / 32768.0
-        elif width == 4:
-            arr = np.frombuffer(frames, dtype="<i4").astype(np.float32) / 2147483648.0
-        else:
-            arr = (np.frombuffer(frames, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
+        arr = _decode_wav_frames(frames, width)
         if channels > 1:
             arr = arr.reshape(-1, channels).mean(axis=1)
         return arr, rate
 
-    if "l16" in low or "pcm" in low:
+    if "l16" in low or "pcm" in low or "wav" in low or not low:
         m = _RATE_RE.search(low)
         rate = int(m.group(1)) if m else 24000
-        arr = np.frombuffer(data, dtype="<i2").astype(np.float32) / 32768.0
-        return arr, rate
+        return _pcm16_to_float(data), rate
 
-    import miniaudio
-
-    decoded = miniaudio.decode(
-        data,
-        output_format=miniaudio.SampleFormat.FLOAT32,
-        nchannels=1,
-    )
-    return np.array(decoded.samples, dtype=np.float32), int(decoded.sample_rate)
+    return _decode_with_pyav(data)
 
 
 def stop_preview() -> None:
@@ -114,23 +149,31 @@ def _play_samples(
     gen: int,
     stop_ev: threading.Event,
 ) -> None:
-    if not _is_current(gen, stop_ev) or len(samples) == 0:
-        return
-    stream = _open_output_stream(rate)
-    try:
-        for i in range(0, len(samples), _CHUNK_FRAMES):
-            if not _is_current(gen, stop_ev):
-                break
-            stream.write(samples[i : i + _CHUNK_FRAMES])
-    finally:
+    with _play_lock:
+        if not _is_current(gen, stop_ev) or len(samples) == 0:
+            return
+        chunk_frames = max(1, int(rate * _CHUNK_SECONDS))
+        stream = _open_output_stream(rate)
+        cancelled = False
         try:
-            stream.stop()
-        except Exception:
-            pass
-        try:
-            stream.close()
-        except Exception:
-            pass
+            for i in range(0, len(samples), chunk_frames):
+                if not _is_current(gen, stop_ev):
+                    cancelled = True
+                    break
+                stream.write(samples[i : i + chunk_frames])
+                if not _is_current(gen, stop_ev):
+                    cancelled = True
+                    break
+        finally:
+            stopper = getattr(stream, "abort", stream.stop) if cancelled else stream.stop
+            try:
+                stopper()
+            except Exception:
+                pass
+            try:
+                stream.close()
+            except Exception:
+                pass
 
 
 def preview_voice(

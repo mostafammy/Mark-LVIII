@@ -200,9 +200,9 @@ class VoicePreviewTests(unittest.TestCase):
             self.assertTrue(first_closed.wait(2.0))
             self.assertTrue(second_closed.wait(2.0))
 
-        # First stream wrote far fewer than all 10 chunks; second stream completed all 10
-        self.assertLess(writes_per_stream[0], 10)
-        self.assertEqual(writes_per_stream[1], 10)
+        # First stream wrote far fewer than all 20 chunks; second stream completed all 20
+        self.assertLess(writes_per_stream[0], 20)
+        self.assertEqual(writes_per_stream[1], 20)
 
         # Now verify stop_preview cancels mid-stream as well
         writes_per_stream.clear()
@@ -234,7 +234,7 @@ class VoicePreviewTests(unittest.TestCase):
             voice_preview.stop_preview()
             self.assertTrue(third_closed.wait(2.0))
 
-        self.assertLess(writes_per_stream[0], 10)
+        self.assertLess(writes_per_stream[0], 20)
 
     def test_preview_voice_reports_error_when_tts_returns_none(self) -> None:
         from core import voice_preview
@@ -365,6 +365,199 @@ class CustomizeOverlayVoicePreviewTests(unittest.TestCase):
         kwargs["on_error"]("TTS unavailable")
         self.assertEqual(emitted_logs, ["SYS: TTS unavailable"])
         ov.deleteLater()
+
+
+class ReviewFixesTests(unittest.TestCase):
+    def setUp(self) -> None:
+        from core import voice_preview
+        voice_preview.stop_preview()
+        with voice_preview._lock:
+            voice_preview._cache.clear()
+        with gemini._cool_lock:
+            gemini._cooldown.clear()
+            gemini._gone.clear()
+
+    def tearDown(self) -> None:
+        from core import voice_preview
+        voice_preview.stop_preview()
+        with gemini._cool_lock:
+            gemini._cooldown.clear()
+            gemini._gone.clear()
+
+    def test_decode_audio_compressed_uses_pyav(self) -> None:
+        import av
+        from core import voice_preview
+
+        # Encode 0.1 s of 24 kHz mono sine wave to FLAC (compressed container) in memory
+        rate = 24000
+        t = np.linspace(0, 0.1, int(rate * 0.1), endpoint=False, dtype=np.float32)
+        tone = (np.sin(2 * np.pi * 440 * t) * 0.5).astype(np.float32)
+        buf = io.BytesIO()
+        with av.open(buf, mode="w", format="flac") as container:
+            stream = container.add_stream("flac", rate=rate, layout="mono")
+            frame = av.AudioFrame.from_ndarray(
+                (tone * 32767.0).astype("<i2").reshape(1, -1),
+                format="s16",
+                layout="mono",
+            )
+            frame.sample_rate = rate
+            for pkt in stream.encode(frame):
+                container.mux(pkt)
+            for pkt in stream.encode(None):
+                container.mux(pkt)
+
+        samples, out_rate = voice_preview.decode_audio(buf.getvalue(), "audio/flac")
+        self.assertEqual(out_rate, rate)
+        self.assertEqual(samples.dtype, np.float32)
+        self.assertGreater(len(samples), 2000)
+
+    def test_play_samples_aborts_on_cancel_and_stops_on_completion(self) -> None:
+        from core import voice_preview
+
+        events: list[str] = []
+        chunk_sizes: list[int] = []
+
+        class FakeStream:
+            def __init__(self, **kwargs):
+                pass
+            def start(self):
+                pass
+            def write(self, data):
+                chunk_sizes.append(len(data))
+            def stop(self):
+                events.append("stop")
+            def abort(self):
+                events.append("abort")
+            def close(self):
+                events.append("close")
+
+        # Normal completion -> stop()
+        ev1 = threading.Event()
+        samples = np.zeros(8000, dtype=np.float32)
+        with patch.object(voice_preview.audio_devices, "resolve", return_value=None), \
+             patch.object(voice_preview, "get_output_device", return_value=""), \
+             patch.object(voice_preview.sd, "OutputStream", FakeStream):
+            with voice_preview._lock:
+                voice_preview._gen += 1
+                g1 = voice_preview._gen
+            voice_preview._play_samples(samples, 8000, g1, ev1)
+
+        self.assertEqual(events, ["stop", "close"])
+        self.assertTrue(all(sz <= 800 for sz in chunk_sizes), chunk_sizes)
+
+        # Cancelled mid-stream -> abort()
+        events.clear()
+        ev2 = threading.Event()
+
+        class CancellingStream(FakeStream):
+            def write(self, data):
+                super().write(data)
+                ev2.set()
+
+        with patch.object(voice_preview.audio_devices, "resolve", return_value=None), \
+             patch.object(voice_preview, "get_output_device", return_value=""), \
+             patch.object(voice_preview.sd, "OutputStream", CancellingStream):
+            with voice_preview._lock:
+                voice_preview._gen += 1
+                g2 = voice_preview._gen
+            voice_preview._play_samples(samples, 8000, g2, ev2)
+
+        self.assertEqual(events, ["abort", "close"])
+
+    def test_preview_voice_serializes_output_streams_across_rapid_clicks(self) -> None:
+        from core import voice_preview
+
+        wav = _make_wav_bytes(np.zeros(24000, dtype=np.int16), 24000)
+        # Pre-warm cache for second voice so click 2 reaches playback immediately
+        voice_preview._cache[("Puck", voice_preview.sample_text("Puck", "JARVIS"))] = (
+            np.zeros(4800, dtype=np.float32),
+            24000,
+        )
+
+        active_streams = 0
+        max_concurrent = 0
+        stream1_writing = threading.Event()
+        allow_stream1_exit = threading.Event()
+        stream2_done = threading.Event()
+        stream_lock = threading.Lock()
+        stream_count = 0
+
+        class SerialCheckStream:
+            def __init__(self, **kwargs):
+                nonlocal active_streams, max_concurrent, stream_count
+                with stream_lock:
+                    stream_count += 1
+                    self.num = stream_count
+                    active_streams += 1
+                    max_concurrent = max(max_concurrent, active_streams)
+            def start(self):
+                pass
+            def write(self, data):
+                if self.num == 1:
+                    stream1_writing.set()
+                    allow_stream1_exit.wait(1.0)
+            def stop(self):
+                pass
+            def abort(self):
+                allow_stream1_exit.set()
+            def close(self):
+                nonlocal active_streams
+                with stream_lock:
+                    active_streams -= 1
+                if self.num == 2:
+                    stream2_done.set()
+
+        with patch.object(voice_preview.gemini, "tts_audio", return_value=(wav, "audio/wav")), \
+             patch.object(voice_preview.audio_devices, "resolve", return_value=None), \
+             patch.object(voice_preview, "get_output_device", return_value=""), \
+             patch.object(voice_preview.sd, "OutputStream", SerialCheckStream):
+            voice_preview.preview_voice("Charon", "JARVIS")
+            self.assertTrue(stream1_writing.wait(2.0))
+            voice_preview.preview_voice("Puck", "JARVIS")
+            allow_stream1_exit.set()
+            self.assertTrue(stream2_done.wait(2.0))
+
+        self.assertEqual(max_concurrent, 1)
+
+    def test_tts_audio_missing_mime_sniffs_riff_and_decode_handles_odd_pcm_and_24bit_wav(self) -> None:
+        from core import voice_preview
+
+        pcm = np.array([0, 16384, -16384], dtype="<i2").tobytes()
+
+        class FakeModels:
+            def generate_content(self, *, model, contents, config):
+                return _fake_audio_response(pcm, None)
+
+        fake_client = SimpleNamespace(models=FakeModels())
+        with patch.object(gemini, "api_key", return_value="test-key"), \
+             patch.object(gemini, "client", return_value=fake_client):
+            raw, mime = gemini.tts_audio("Hi", "Charon")
+
+        self.assertEqual(raw, pcm)
+        self.assertNotIn("wav", mime.lower())
+
+        # Mislabelled non-RIFF payload claiming audio/wav should not crash wave.open
+        decoded_mislabelled, rate1 = voice_preview.decode_audio(pcm, "audio/wav")
+        self.assertEqual(rate1, 24000)
+        self.assertEqual(len(decoded_mislabelled), 3)
+
+        # Odd trailing byte on 16-bit PCM trims safely
+        decoded_odd, rate2 = voice_preview.decode_audio(pcm + b"\x7f", "audio/pcm")
+        self.assertEqual(rate2, 24000)
+        self.assertEqual(len(decoded_odd), 3)
+
+        # 24-bit mono WAV decodes cleanly (half-scale positive sample ~ +0.5)
+        buf24 = io.BytesIO()
+        with wave.open(buf24, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(3)
+            wf.setframerate(24000)
+            # +4194304 in 24-bit signed little-endian = 0x400000 -> 0.5
+            wf.writeframes(b"\x00\x00\x40\x00\x00\xc0")
+        decoded_24, rate3 = voice_preview.decode_audio(buf24.getvalue(), "audio/wav")
+        self.assertEqual(rate3, 24000)
+        self.assertAlmostEqual(float(decoded_24[0]), 0.5, places=4)
+        self.assertAlmostEqual(float(decoded_24[1]), -0.5, places=4)
 
 
 if __name__ == "__main__":

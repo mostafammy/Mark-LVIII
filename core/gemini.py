@@ -885,8 +885,11 @@ def tts_audio(text: str, voice: str, timeout_ms: int = DEFAULT_TIMEOUT_MS,
                     blob = getattr(part, "inline_data", None)
                     data = getattr(blob, "data", None) if blob is not None else None
                     if data:
-                        mime = getattr(blob, "mime_type", None) or "audio/wav"
-                        return bytes(data), str(mime)
+                        raw_bytes = bytes(data)
+                        mime = getattr(blob, "mime_type", None) or (
+                            "audio/wav" if raw_bytes[:4] == b"RIFF" else "audio/pcm"
+                        )
+                        return raw_bytes, str(mime)
             raise RuntimeError("TTS response contained no audio data")
         except Exception as e:
             if _record_model_error(model, e):
