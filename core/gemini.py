@@ -203,6 +203,16 @@ LIVE_MODELS = (
 # only the fallback for when this module is imported without it (tests).
 _LIVE_FALLBACK = LIVE_MODELS[0]
 
+# REST text-to-speech models for short voice previews using Gemini's prebuilt
+# voices, keeping the Live pool untouched.
+TTS_MODELS = (
+    "models/gemini-3.8-flash-lite-tts",
+    "models/gemini-3.8-flash-tts",
+    "models/gemini-3.1-flash-tts-preview",
+    "models/gemini-2.5-flash-preview-tts",
+    "models/gemini-2.5-pro-preview-tts",
+)
+
 # How many one-shot Live sessions may exist at once.
 #
 # THE USER'S CONVERSATION OUTRANKS EVERY SIDE CALL.
@@ -810,23 +820,77 @@ def call(contents, tier: str = FAST, config=None,
                 kwargs["config"] = config
             return cl.models.generate_content(**kwargs)
         except Exception as e:
-            msg = str(e)
-            if is_key_error(msg) and not model.startswith(PROVIDER_PREFIX):
+            if _record_model_error(model, e):
                 key_refused = True
-                print(f"[Gemini] the API key was refused — {msg[:120]}")
-            elif is_quota_error(msg):
-                _cool(model)
-                print(f"[Gemini] {model}: out of quota — skipping it for "
-                      f"{_COOLDOWN_SECONDS // 60} minutes")
-            elif is_gone_error(msg):
-                _cool(model, _GONE_SECONDS)
-                print(f"[Gemini] {model}: unavailable to this key — set aside")
-            elif is_unavailable_error(msg):
-                _cool(model, _UNAVAILABLE_SECONDS)
-                print(f"[Gemini] {model}: not answering — resting it for "
-                      f"{_UNAVAILABLE_SECONDS // 60} minutes")
-            else:
-                print(f"[Gemini] {model}: {type(e).__name__}: {msg[:140]}")
+    return None
+
+
+def _record_model_error(model: str, err: Exception) -> bool:
+    """Cool a REST rung on quota/absence/overload. Returns True if the Gemini
+    API key itself was refused."""
+    msg = str(err)
+    if is_key_error(msg) and not str(model).startswith(PROVIDER_PREFIX):
+        print(f"[Gemini] the API key was refused — {msg[:120]}")
+        return True
+    if is_quota_error(msg):
+        _cool(model)
+        print(f"[Gemini] {model}: out of quota — skipping it for "
+              f"{_COOLDOWN_SECONDS // 60} minutes")
+    elif is_gone_error(msg):
+        _cool(model, _GONE_SECONDS)
+        print(f"[Gemini] {model}: unavailable to this key — set aside")
+    elif is_unavailable_error(msg):
+        _cool(model, _UNAVAILABLE_SECONDS)
+        print(f"[Gemini] {model}: not answering — resting it for "
+              f"{_UNAVAILABLE_SECONDS // 60} minutes")
+    else:
+        print(f"[Gemini] {model}: {type(err).__name__}: {msg[:140]}")
+    return False
+
+
+def tts_audio(text: str, voice: str, timeout_ms: int = DEFAULT_TIMEOUT_MS,
+              key: str = "") -> tuple[bytes, str] | None:
+    """Synthesize `text` in Gemini prebuilt `voice` via REST TTS models.
+
+    Returns `(raw_bytes, mime_type)` or `None` when no key is configured or
+    every TTS rung fails.
+    """
+    from google.genai import types as gtypes
+
+    resolved_key = key or api_key()
+    if not resolved_key:
+        return None
+
+    cfg = gtypes.GenerateContentConfig(
+        response_modalities=["AUDIO"],
+        speech_config=gtypes.SpeechConfig(
+            voice_config=gtypes.VoiceConfig(
+                prebuilt_voice_config=gtypes.PrebuiltVoiceConfig(
+                    voice_name=voice,
+                )
+            )
+        ),
+    )
+    cl = None
+    for model in usable_rungs(TTS_MODELS):
+        try:
+            if cl is None:
+                cl = client(timeout_ms=timeout_ms, key=resolved_key)
+            resp = cl.models.generate_content(
+                model=model, contents=text, config=cfg
+            )
+            for cand in getattr(resp, "candidates", None) or ():
+                content = getattr(cand, "content", None)
+                for part in getattr(content, "parts", None) or ():
+                    blob = getattr(part, "inline_data", None)
+                    data = getattr(blob, "data", None) if blob is not None else None
+                    if data:
+                        mime = getattr(blob, "mime_type", None) or "audio/wav"
+                        return bytes(data), str(mime)
+            raise RuntimeError("TTS response contained no audio data")
+        except Exception as e:
+            if _record_model_error(model, e):
+                return None
     return None
 
 
