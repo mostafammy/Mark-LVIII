@@ -601,6 +601,30 @@ class SpeakerEngineTests(unittest.TestCase):
                 self.assertTrue(target.is_file())
                 self.assertFalse(target.with_suffix(".onnx.part").exists())
 
+    def test_pip_install_argv_prefers_pip_when_present(self) -> None:
+        from core import paths
+
+        with (
+            patch.object(paths, "is_compiled", return_value=False),
+            patch("importlib.util.find_spec", return_value=object()),
+        ):
+            argv = paths.pip_install_argv("sherpa-onnx")
+        self.assertEqual(argv, [sys.executable, "-m", "pip", "install", "sherpa-onnx"])
+
+    def test_pip_install_argv_falls_back_to_uv_when_pip_missing(self) -> None:
+        from core import paths
+
+        with (
+            patch.object(paths, "is_compiled", return_value=False),
+            patch("importlib.util.find_spec", return_value=None),
+            patch("shutil.which", return_value="/path/to/uv"),
+        ):
+            argv = paths.pip_install_argv("sherpa-onnx")
+        self.assertEqual(
+            argv,
+            ["/path/to/uv", "pip", "install", "--python", sys.executable, "sherpa-onnx"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

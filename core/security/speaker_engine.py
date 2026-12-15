@@ -7,6 +7,7 @@ import importlib.util
 import os
 from pathlib import Path
 import subprocess
+import sys
 import threading
 from typing import Any, Callable
 
@@ -55,6 +56,14 @@ def _install_package(logger: Callable[[str], None], tell: Callable[[str], None])
 
     logger("Voice Lock: installing sherpa-onnx (one-time)...")
     tell("Voice Lock: installing sherpa-onnx (one-time)...")
+    if importlib.util.find_spec("pip") is None and len(argv) >= 3 and argv[1:3] == ["-m", "pip"]:
+        subprocess.run(
+            [sys.executable, "-m", "ensurepip", "--upgrade"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
     res = subprocess.run(
         argv,
         capture_output=True,

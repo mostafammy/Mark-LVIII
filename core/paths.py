@@ -69,6 +69,14 @@ def pip_install_argv(*packages: str) -> list[str] | None:
     """argv that installs packages for this program, or None in a frozen build."""
     if is_compiled():
         return None
+    import importlib.util
+    import shutil
+
+    if importlib.util.find_spec("pip") is not None:
+        return [sys.executable, "-m", "pip", "install", *packages]
+    uv = shutil.which("uv")
+    if uv:
+        return [uv, "pip", "install", "--python", sys.executable, *packages]
     return [sys.executable, "-m", "pip", "install", *packages]
 
 
