@@ -32,9 +32,15 @@ class FakeEnrollmentSession:
         self.level_value = level_value
         self.cancelled = False
         self.retried = 0
+        self.flushed = 0
+        self.call_order: list[str] = []
         self.finished = False
         self.capture_results: list[tuple[bool, str]] = []
         self.finish_result: tuple[bool, str] = (True, "Voice Lock enrolled and enabled.")
+
+    def flush_input(self) -> None:
+        self.flushed += 1
+        self.call_order.append("flush_input")
 
     def level(self) -> float:
         if self.cancelled or self.finished:
@@ -42,6 +48,7 @@ class FakeEnrollmentSession:
         return self.level_value
 
     def capture_step(self, timeout_s: float = 8.0) -> tuple[bool, str]:
+        self.call_order.append("capture_step")
         if self.cancelled:
             return False, "Enrollment cancelled."
         if self.capture_results:
@@ -383,6 +390,139 @@ class VoiceLockOverlayTests(unittest.TestCase):
             win.close()
             win.deleteLater()
             self._app.processEvents()
+
+    def test_active_true_allows_disarm_even_when_unready_or_unenrolled(self) -> None:
+        from gui.voice_lock_overlay import VoiceLockOverlay
+
+        for ready, enrolled in ((False, False), (True, False), (False, True)):
+            svc = FakeVoiceLockService(installed=ready, ready=ready, enrolled=enrolled, active=True)
+            ov = VoiceLockOverlay(svc)
+            try:
+                self.assertTrue(ov._toggle_btn.isEnabled())
+                self.assertEqual(ov._toggle_btn.text(), "VOICE LOCK: ON")
+                ov._toggle_btn.click()
+                self._app.processEvents()
+                self.assertEqual(svc.enabled_calls, [False])
+                self.assertFalse(ov._toggle_btn.isEnabled())
+                self.assertEqual(ov._toggle_btn.text(), "VOICE LOCK: OFF")
+            finally:
+                ov.deleteLater()
+
+    def test_stale_step_done_from_cancelled_session_ignored(self) -> None:
+        from gui.voice_lock_overlay import VoiceLockOverlay
+
+        svc = FakeVoiceLockService(installed=True, ready=True, enrolled=False, active=False)
+        ov = VoiceLockOverlay(svc)
+        try:
+            sess1 = svc.begin_enrollment()
+            sess2 = svc.begin_enrollment()
+            ov._session = sess2
+            ov._busy = True
+            ov._on_step_done(sess1, False, "Enrollment cancelled.")
+            self.assertTrue(ov._busy)
+            self.assertIs(ov._session, sess2)
+        finally:
+            ov._cancel_enrollment()
+            ov.deleteLater()
+
+    def test_worker_exceptions_still_fire_completion_signals(self) -> None:
+        from gui.voice_lock_overlay import VoiceLockOverlay
+
+        svc = FakeVoiceLockService(installed=False, ready=False, enrolled=False, active=False)
+        ov = VoiceLockOverlay(svc)
+        ov.show()
+        self._app.processEvents()
+        try:
+            with patch(
+                "core.security.speaker_engine.install_and_download",
+                side_effect=RuntimeError("network boom"),
+            ):
+                ov._install_btn.click()
+                done = _pump_until(self._app, lambda: not ov._installing)
+                self.assertTrue(done)
+            self.assertIn("network boom", ov._feedback_lbl.text())
+
+            svc._installed = True
+            svc._ready = True
+            ov._refresh_ui()
+            sess = svc.begin_enrollment()
+            sess.capture_step = lambda timeout_s=8.0: (_ for _ in ()).throw(RuntimeError("capture boom"))  # type: ignore[method-assign]
+            ov._session = sess
+            ov._on_record()
+            done = _pump_until(self._app, lambda: not ov._busy)
+            self.assertTrue(done)
+            self.assertIn("capture boom", ov._feedback_lbl.text())
+        finally:
+            ov.hide()
+            ov.deleteLater()
+
+    def test_clear_armed_resets_on_actions_and_hide(self) -> None:
+        from gui.voice_lock_overlay import VoiceLockOverlay
+
+        svc = FakeVoiceLockService(installed=True, ready=True, enrolled=True, active=True)
+        ov = VoiceLockOverlay(svc)
+        ov.show()
+        self._app.processEvents()
+        try:
+            # _toggle_enabled
+            ov._clear_btn.click()
+            self.assertTrue(ov._clear_armed)
+            ov._toggle_btn.click()
+            self.assertFalse(ov._clear_armed)
+            self.assertEqual(ov._clear_btn.text(), "CLEAR VOICEPRINT")
+
+            # _on_sensitivity_changed
+            ov._clear_btn.click()
+            self.assertTrue(ov._clear_armed)
+            ov._sens_combo.setCurrentText("Strict")
+            self.assertFalse(ov._clear_armed)
+            self.assertEqual(ov._clear_btn.text(), "CLEAR VOICEPRINT")
+
+            # _on_record + _on_retry + _on_cancel
+            ov._clear_btn.click()
+            self.assertTrue(ov._clear_armed)
+            ov._on_record()
+            self.assertFalse(ov._clear_armed)
+            done = _pump_until(self._app, lambda: not ov._busy)
+            self.assertTrue(done)
+
+            ov._clear_btn.click()
+            self.assertTrue(ov._clear_armed)
+            ov._on_retry()
+            self.assertFalse(ov._clear_armed)
+
+            ov._clear_btn.click()
+            self.assertTrue(ov._clear_armed)
+            ov._on_cancel()
+            self.assertFalse(ov._clear_armed)
+
+            # hideEvent
+            ov._clear_btn.click()
+            self.assertTrue(ov._clear_armed)
+            ov.hide()
+            self._app.processEvents()
+            self.assertFalse(ov._clear_armed)
+            self.assertEqual(ov._clear_btn.text(), "CLEAR VOICEPRINT")
+        finally:
+            ov.deleteLater()
+
+    def test_on_record_flushes_session_input_before_capture(self) -> None:
+        from gui.voice_lock_overlay import VoiceLockOverlay
+
+        svc = FakeVoiceLockService(installed=True, ready=True, enrolled=False, active=False)
+        ov = VoiceLockOverlay(svc)
+        ov.show()
+        self._app.processEvents()
+        try:
+            ov._on_record()
+            done = _pump_until(self._app, lambda: not ov._busy)
+            self.assertTrue(done)
+            sess = svc.sessions[-1]
+            self.assertEqual(sess.flushed, 1)
+            self.assertEqual(sess.call_order[:2], ["flush_input", "capture_step"])
+        finally:
+            ov.hide()
+            ov.deleteLater()
 
 
 if __name__ == "__main__":

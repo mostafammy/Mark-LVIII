@@ -16,7 +16,7 @@ from core.security.ports import Clock, MonotonicClock, SpeakerEmbedder
 from core.security.profile_store import BiometricProfile, ProfileStore
 from core.security.sensitivity import Sensitivity, VOICE_THRESHOLDS
 from core.security.vectors import best_score, cosine, l2_normalize
-from core.security.voice_gate import EnergyVad, Forward, Rejected, Verify, VoiceGate
+from core.security.voice_gate import EnergyVad, Forward, GateState, Rejected, Verify, VoiceGate
 from memory import config_manager
 
 ENROLL_PROMPTS: tuple[str, str, str] = (
@@ -31,6 +31,7 @@ _ENROLL_QUEUE_MAX_BLOCKS = 300
 _AUDIO_QUEUE_MAX = 200
 _REJECT_LOG_INTERVAL_S = 5.0
 _MISSING_LOG_INTERVAL_S = 60.0
+_AUDIO_GAP_RESET_S = 1.2
 _RMS_METER_SCALE = 8000.0
 
 _ITEM_AUDIO = "audio"
@@ -143,6 +144,11 @@ class EnrollmentSession:
             count = len(self._samples)
         return True, f"Sample {count}/3 captured."
 
+    def flush_input(self) -> None:
+        """Discard buffered pre-record audio blocks before starting a capture step."""
+        with self._cond:
+            self._blocks.clear()
+
     def retry_step(self) -> None:
         """Clear buffered audio and undo the most recently captured step if any."""
         with self._cond:
@@ -222,6 +228,7 @@ class VoiceLockService:
             sample_rate=self._sample_rate,
         )
         self._last_emit: Callable[[bytes], None] | None = None
+        self._last_audio_at: float | None = None
         self._last_reject_log_at: float | None = None
         self._last_missing_log_at: float | None = None
 
@@ -281,13 +288,15 @@ class VoiceLockService:
                 )
                 self._worker.start()
 
-    def _enqueue_control(self, kind: str) -> None:
+    def _enqueue_control(self, kind: str, callback: Any = None) -> bool:
         self._ensure_worker()
-        if self._stopped:
-            return
-        item = (kind, None, None)
+        with self._worker_lock:
+            if self._stopped:
+                return False
+        item = (kind, None, callback)
         try:
             self._queue.put_nowait(item)
+            return True
         except queue.Full:
             try:
                 self._queue.get_nowait()
@@ -296,8 +305,13 @@ class VoiceLockService:
                 pass
             try:
                 self._queue.put_nowait(item)
+                return True
             except queue.Full:
-                pass
+                return False
+
+    def reset_gate(self) -> None:
+        """Thread-safely reset the verification gate to IDLE."""
+        self._reset_gate()
 
     def _reset_gate(self) -> None:
         with self._worker_lock:
@@ -306,9 +320,13 @@ class VoiceLockService:
             self._enqueue_control(_ITEM_RESET)
         else:
             self._gate.reset()
+            self._last_audio_at = None
 
     def feed(self, block: np.ndarray, emit: Callable[[bytes], None]) -> None:
         """Accept a live microphone block, copy it, and route to enrollment or gate queue."""
+        with self._worker_lock:
+            if self._stopped:
+                return
         arr = np.asarray(block, dtype=np.int16)
         if arr.ndim > 1:
             arr = arr[:, 0]
@@ -332,9 +350,14 @@ class VoiceLockService:
         """Open the gate immediately after owner-verified wake word detection."""
         self._enqueue_control(_ITEM_WAKE)
 
-    def ptt_released(self) -> None:
+    def ptt_released(self, on_done: Callable[[bool], None] | None = None) -> None:
         """Flush buffered speech for verification when push-to-talk is released."""
-        self._enqueue_control(_ITEM_PTT_RELEASE)
+        if not self._enqueue_control(_ITEM_PTT_RELEASE, callback=on_done):
+            if callable(on_done):
+                try:
+                    on_done(False)
+                except Exception:
+                    pass
 
     def verify_clip(self, pcm: np.ndarray) -> bool:
         """Synchronously verify an arbitrary int16 PCM clip against the enrolled profile."""
@@ -496,21 +519,42 @@ class VoiceLockService:
         kind, payload, emit = item
         if kind == _ITEM_RESET:
             self._gate.reset()
+            self._last_audio_at = None
             return
 
         if kind == _ITEM_WAKE:
+            self._last_audio_at = self._clock.now()
             if self.active and self._get_embedder().ready() and self._get_profile() is not None:
                 self._gate.open_now()
             return
 
         if kind == _ITEM_PTT_RELEASE:
-            if not self.active:
-                return
-            if not self._get_embedder().ready() or self._get_profile() is None:
-                self._gate.reset()
-                return
-            events = self._gate.flush_on_release()
-            self._handle_gate_events(events, self._last_emit)
+            on_done = emit
+            accepted = False
+            try:
+                if not self.active:
+                    accepted = True
+                elif not self._get_embedder().ready() or self._get_profile() is None:
+                    self._gate.reset()
+                    accepted = False
+                else:
+                    prev_state = self._gate.state
+                    events = self._gate.flush_on_release()
+                    forwarded = self._handle_gate_events(events, self._last_emit)
+                    if prev_state in (GateState.OPEN, GateState.IDLE):
+                        accepted = True
+                    elif prev_state == GateState.VERIFYING:
+                        accepted = forwarded
+                    else:
+                        accepted = False
+                    self._gate.reset()
+                    self._last_audio_at = None
+            finally:
+                if callable(on_done):
+                    try:
+                        on_done(accepted)
+                    except Exception:
+                        pass
             return
 
         if kind != _ITEM_AUDIO:
@@ -526,9 +570,9 @@ class VoiceLockService:
             return
 
         embedder = self._get_embedder()
-        profile = self._get_profile()
-        if not embedder.ready() or profile is None:
+        if not embedder.ready():
             self._gate.reset()
+            self._last_audio_at = None
             self._log_throttled(
                 "_last_missing_log_at",
                 _MISSING_LOG_INTERVAL_S,
@@ -536,24 +580,48 @@ class VoiceLockService:
             )
             return
 
+        profile = self._get_profile()
+        if profile is None:
+            self._gate.reset()
+            self._last_audio_at = None
+            self._log_throttled(
+                "_last_missing_log_at",
+                _MISSING_LOG_INTERVAL_S,
+                "SYS: Voice Lock is on but no voice profile is enrolled — open VOICE LOCK to enroll or turn off.",
+            )
+            return
+
+        now = self._clock.now()
+        if (
+            self._last_audio_at is not None
+            and (now - self._last_audio_at) >= _AUDIO_GAP_RESET_S
+            and self._gate.state != GateState.IDLE
+        ):
+            self._gate.reset()
+        self._last_audio_at = now
+
         events = self._gate.push(payload)
         self._handle_gate_events(events, emit)
 
     def _handle_gate_events(
         self, events: list[Any], emit: Callable[[bytes], None] | None
-    ) -> None:
+    ) -> bool:
+        forwarded = False
         for ev in events:
             if isinstance(ev, Forward):
+                forwarded = True
                 if emit is not None:
                     for b in ev.blocks:
                         emit(b.tobytes())
             elif isinstance(ev, Verify):
                 accepted = self.verify_clip(ev.pcm)
                 res_events = self._gate.resolve(accepted)
-                self._handle_gate_events(res_events, emit)
+                if self._handle_gate_events(res_events, emit):
+                    forwarded = True
             elif isinstance(ev, Rejected):
                 self._log_throttled(
                     "_last_reject_log_at",
                     _REJECT_LOG_INTERVAL_S,
                     "SYS: Voice not recognized — ignored.",
                 )
+        return forwarded

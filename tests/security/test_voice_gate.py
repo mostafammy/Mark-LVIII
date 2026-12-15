@@ -178,6 +178,18 @@ class VoiceGateTests(unittest.TestCase):
         self.assertIsInstance(events[0], Verify)
         self.assertEqual(self.gate.state, GateState.PENDING)
 
+    def test_flush_on_release_closes_open_and_clears_rejected(self) -> None:
+        self.gate.open_now()
+        self.assertEqual(self.gate.state, GateState.OPEN)
+        self.assertEqual(self.gate.flush_on_release(), [])
+        self.assertEqual(self.gate.state, GateState.IDLE)
+
+        _feed(self.gate, speech(1.05))
+        self.gate.resolve(False)
+        self.assertEqual(self.gate.state, GateState.REJECTED)
+        self.assertEqual(self.gate.flush_on_release(), [])
+        self.assertEqual(self.gate.state, GateState.IDLE)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -33,7 +33,7 @@ class VoiceLockOverlay(_HudOverlay):
     )
 
     _progress = pyqtSignal(str)
-    _step_done = pyqtSignal(bool, str)
+    _step_done = pyqtSignal(object, bool, str)
     _install_done = pyqtSignal(bool, str)
     closed = pyqtSignal()
 
@@ -243,6 +243,7 @@ class VoiceLockOverlay(_HudOverlay):
         st = self._service.status()
         ready = bool(st.get("ready"))
         enrolled = bool(st.get("enrolled"))
+        active = bool(st.get("active"))
         enabled = bool(st.get("enabled"))
         sens = str(st.get("sensitivity") or "balanced").lower()
 
@@ -262,9 +263,9 @@ class VoiceLockOverlay(_HudOverlay):
         self._install_btn.setVisible(not ready)
         self._install_btn.setEnabled((not ready) and (not self._installing))
 
-        self._toggle_btn.setEnabled(ready and enrolled and (not self._busy))
-        self._toggle_btn.setText("VOICE LOCK: ON" if enabled else "VOICE LOCK: OFF")
-        self._toggle_btn.setStyleSheet(btn_css("on" if enabled else "off", align="center"))
+        self._toggle_btn.setEnabled((active or (ready and enrolled)) and (not self._busy))
+        self._toggle_btn.setText("VOICE LOCK: ON" if active else "VOICE LOCK: OFF")
+        self._toggle_btn.setStyleSheet(btn_css("on" if active else "off", align="center"))
 
         sens_map = {"standard": 0, "balanced": 1, "strict": 2}
         self._sens_combo.blockSignals(True)
@@ -300,6 +301,11 @@ class VoiceLockOverlay(_HudOverlay):
             self._clear_btn.setText("CLEAR VOICEPRINT")
             self._clear_btn.setStyleSheet(btn_css("dim", align="center"))
 
+    def _disarm_clear(self) -> None:
+        if self._clear_armed:
+            self._clear_armed = False
+            self._apply_clear_btn_style()
+
     # ── Install & download ───────────────────────────────────────────────────
 
     def _start_install(self) -> None:
@@ -310,12 +316,15 @@ class VoiceLockOverlay(_HudOverlay):
         self._set_feedback("Installing sherpa-onnx & downloading speaker model (~25 MB)...", C.PRI)
 
         def work() -> None:
-            from core.security import speaker_engine
+            try:
+                from core.security import speaker_engine
 
-            ok, msg = speaker_engine.install_and_download(
-                logger=lambda m: self._progress.emit(str(m)),
-                notify=lambda m: self._progress.emit(str(m)),
-            )
+                ok, msg = speaker_engine.install_and_download(
+                    logger=lambda m: self._progress.emit(str(m)),
+                    notify=lambda m: self._progress.emit(str(m)),
+                )
+            except Exception as exc:
+                ok, msg = False, f"Install failed: {exc}"
             self._install_done.emit(bool(ok), str(msg))
 
         threading.Thread(target=work, daemon=True, name="voice-lock-install").start()
@@ -331,13 +340,18 @@ class VoiceLockOverlay(_HudOverlay):
     # ── Toggle & sensitivity ─────────────────────────────────────────────────
 
     def _toggle_enabled(self) -> None:
+        self._disarm_clear()
         st = self._service.status()
-        if not (st.get("ready") and st.get("enrolled")):
+        if st.get("active"):
+            self._service.set_enabled(False)
+        elif st.get("ready") and st.get("enrolled"):
+            self._service.set_enabled(True)
+        else:
             return
-        self._service.set_enabled(not bool(st.get("enabled")))
         self._refresh_ui()
 
     def _on_sensitivity_changed(self, label: str) -> None:
+        self._disarm_clear()
         sens = Sensitivity.parse(label)
         self._service.set_sensitivity(sens)
         self._set_feedback(f"Sensitivity set to {label}.", C.TEXT_MED)
@@ -347,26 +361,34 @@ class VoiceLockOverlay(_HudOverlay):
     def _on_record(self) -> None:
         if self._busy or self._installing:
             return
+        self._disarm_clear()
         if self._session is None:
             self._session = self._service.begin_enrollment()
             self._meter_timer.start()
 
         session = self._session
+        if hasattr(session, "flush_input"):
+            session.flush_input()
         self._busy = True
         self._refresh_ui()
         step_num = min(session.step + 1, len(self.PROMPTS))
         self._set_feedback(f"Listening for phrase {step_num}/3 — speak clearly...", C.PRI)
 
         def work() -> None:
-            ok, msg = session.capture_step()
-            if ok and session.step >= len(self.PROMPTS):
-                self._progress.emit("Finalizing voiceprint...")
-                ok, msg = session.finish()
-            self._step_done.emit(bool(ok), str(msg))
+            try:
+                ok, msg = session.capture_step()
+                if ok and session.step >= len(self.PROMPTS):
+                    self._progress.emit("Finalizing voiceprint...")
+                    ok, msg = session.finish()
+            except Exception as exc:
+                ok, msg = False, f"Enrollment failed: {exc}"
+            self._step_done.emit(session, bool(ok), str(msg))
 
         threading.Thread(target=work, daemon=True, name="voice-lock-enroll").start()
 
-    def _on_step_done(self, ok: bool, msg: str) -> None:
+    def _on_step_done(self, session: object, ok: bool, msg: str) -> None:
+        if session is not self._session:
+            return
         self._busy = False
         if self._session is None:
             self._meter_timer.stop()
@@ -388,11 +410,13 @@ class VoiceLockOverlay(_HudOverlay):
     def _on_retry(self) -> None:
         if self._session is None or self._busy:
             return
+        self._disarm_clear()
         self._session.retry_step()
         self._set_feedback("Ready to re-record this phrase.", C.TEXT_MED)
         self._refresh_ui()
 
     def _on_cancel(self) -> None:
+        self._disarm_clear()
         self._cancel_enrollment()
         self._set_feedback("Enrollment cancelled.", C.TEXT_DIM)
         self._refresh_ui()
@@ -444,6 +468,7 @@ class VoiceLockOverlay(_HudOverlay):
             self.closed.emit()
 
     def hideEvent(self, e) -> None:
+        self._disarm_clear()
         self._cancel_enrollment()
         super().hideEvent(e)
         self.closed.emit()

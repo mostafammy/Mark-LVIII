@@ -390,6 +390,122 @@ class VoiceLockServiceTests(unittest.TestCase):
         self.assertEqual(detected, [True])
         svc.stop()
 
+    def test_gap_1_2s_resets_open_gate(self) -> None:
+        from core.security.voice_gate import GateState
+
+        svc = self._make_service()
+        emitted: list[bytes] = []
+        svc.open_after_wake()
+        for b in tone_blocks(0.2, 300.0):
+            svc.feed(b, emitted.append)
+        svc._drain()
+        self.assertEqual(svc._gate.state, GateState.OPEN)
+        before_gap = len(emitted)
+        self.assertGreater(before_gap, 0)
+
+        # Short gap (<1.2s) keeps gate OPEN.
+        self.clock.advance(0.5)
+        for b in tone_blocks(0.1, 300.0):
+            svc.feed(b, emitted.append)
+        svc._drain()
+        self.assertGreater(len(emitted), before_gap)
+
+        # Long gap (>=1.2s) resets OPEN -> IDLE so stranger speech is blocked.
+        self.clock.advance(1.2)
+        after_short = len(emitted)
+        for b in tone_blocks(1.2, 700.0):
+            svc.feed(b, emitted.append)
+        svc._drain()
+        self.assertEqual(len(emitted), after_short)
+        self.assertEqual(svc._gate.state, GateState.REJECTED)
+        svc.stop()
+
+    def test_reset_gate_closes_open_gate(self) -> None:
+        from core.security.voice_gate import GateState
+
+        svc = self._make_service()
+        svc.open_after_wake()
+        svc._drain()
+        self.assertEqual(svc._gate.state, GateState.OPEN)
+
+        svc.reset_gate()
+        svc._drain()
+        self.assertEqual(svc._gate.state, GateState.IDLE)
+        svc.stop()
+
+    def test_ptt_released_on_done_callback(self) -> None:
+        svc = self._make_service()
+        emitted: list[bytes] = []
+        results: list[bool] = []
+
+        # Owner 0.6s -> accepted=True
+        for b in tone_blocks(0.6, 300.0):
+            svc.feed(b, emitted.append)
+        svc.ptt_released(on_done=results.append)
+        svc._drain()
+        self.assertEqual(results, [True])
+        self.assertGreater(len(emitted), 0)
+
+        # Stranger 0.6s -> accepted=False
+        emitted.clear()
+        for b in tone_blocks(0.6, 700.0):
+            svc.feed(b, emitted.append)
+        svc.ptt_released(on_done=results.append)
+        svc._drain()
+        self.assertEqual(results, [True, False])
+        self.assertEqual(emitted, [])
+
+        # Short 0.2s clip -> dropped -> accepted=False
+        for b in tone_blocks(0.2, 300.0):
+            svc.feed(b, emitted.append)
+        svc.ptt_released(on_done=results.append)
+        svc._drain()
+        self.assertEqual(results, [True, False, False])
+        svc.stop()
+
+        # Unready embedder -> accepted=False
+        svc_unready = self._make_service(enrolled=True, ready=False, enabled=True)
+        unready_results: list[bool] = []
+        svc_unready.ptt_released(on_done=unready_results.append)
+        svc_unready._drain()
+        self.assertEqual(unready_results, [False])
+        svc_unready.stop()
+
+    def test_missing_profile_log_differs_from_missing_model(self) -> None:
+        svc = self._make_service(enrolled=False, ready=True, enabled=True)
+        emitted: list[bytes] = []
+        for b in tone_blocks(0.5, 300.0):
+            svc.feed(b, emitted.append)
+        svc._drain()
+        self.assertEqual(emitted, [])
+        self.assertTrue(any("no voice profile is enrolled" in m for m in self.logs), self.logs)
+        self.assertFalse(any("model is missing" in m for m in self.logs), self.logs)
+        svc.stop()
+
+    def test_enrollment_flush_input_clears_stale_blocks(self) -> None:
+        svc = self._make_service(enrolled=False, ready=True, enabled=False)
+        session = svc.begin_enrollment()
+        for b in tone_blocks(3.6, 300.0):
+            svc.feed(b, lambda _bytes: None)
+        session.flush_input()
+        ok, _msg = session.capture_step(timeout_s=0.05)
+        self.assertFalse(ok)
+        for b in tone_blocks(3.6, 300.0):
+            svc.feed(b, lambda _bytes: None)
+        ok, _msg = session.capture_step(timeout_s=1.0)
+        self.assertTrue(ok)
+        session.cancel()
+        svc.stop()
+
+    def test_feed_after_stop_is_ignored(self) -> None:
+        svc = self._make_service()
+        svc.stop()
+        emitted: list[bytes] = []
+        for b in tone_blocks(0.2, 300.0):
+            svc.feed(b, emitted.append)
+        self.assertTrue(svc._queue.empty())
+        self.assertEqual(emitted, [])
+
 
 class ConfigVoiceLockTests(unittest.TestCase):
     def test_config_voice_lock_defaults(self) -> None:

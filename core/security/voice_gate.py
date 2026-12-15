@@ -185,14 +185,8 @@ class VoiceGate:
 
     def flush_on_release(self) -> list[GateEvent]:
         """Flush buffered utterance on push-to-talk release."""
-        if self._state == GateState.IDLE:
-            self._preroll.clear()
-            self._preroll_sample_count = 0
-            self._onset_blocks.clear()
-            self._onset_samples = 0
-            return []
-
         if self._state != GateState.VERIFYING:
+            self.reset()
             return []
 
         if self._speech_samples >= self._min_samples:

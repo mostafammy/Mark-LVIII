@@ -839,6 +839,9 @@ class JarvisLive:
         detector = getattr(self, "_wake_detector", None)
         if detector is not None:
             detector.reset()        # nothing heard before sleeping may wake it again
+        voice_lock = getattr(self, "_voice_lock", None)
+        if voice_lock is not None:
+            voice_lock.reset_gate()
         self.set_speaking(False)
         self.ui.set_state("SLEEPING")
         self.ui.write_log(f"SYS: Sleeping — {reason}. Say 'Hey Jarvis' to wake me.")
@@ -1348,8 +1351,23 @@ class JarvisLive:
         # talk to one. Scheduled onto the loop because this may arrive on the
         # hotkey thread.
         if not held and self._voice_lock.active:
-            self._voice_lock.ptt_released()
-        if not held and self._engine is not None and self._loop is not None:
+            if self._engine is not None and self._loop is not None:
+                loop = self._loop
+
+                def _on_ptt_verified(accepted: bool) -> None:
+                    if not accepted:
+                        return
+                    try:
+                        asyncio.run_coroutine_threadsafe(
+                            self._flush_ptt_after_out_queue(), loop
+                        )
+                    except Exception as e:
+                        print(f"[JARVIS] PTT flush failed: {e}")
+
+                self._voice_lock.ptt_released(on_done=_on_ptt_verified)
+            else:
+                self._voice_lock.ptt_released()
+        elif not held and self._engine is not None and self._loop is not None:
             try:
                 asyncio.run_coroutine_threadsafe(
                     self._engine.flush_microphone(SEND_SAMPLE_RATE), self._loop)
@@ -1373,6 +1391,19 @@ class JarvisLive:
             self.ui.set_state(state)
         except Exception:
             pass
+
+    async def _flush_ptt_after_out_queue(self) -> None:
+        if self._engine is None:
+            return
+        deadline = time.monotonic() + 0.5
+        while (
+            self.out_queue is not None
+            and not self.out_queue.empty()
+            and time.monotonic() < deadline
+        ):
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0)
+        await self._engine.flush_microphone(SEND_SAMPLE_RATE)
 
     def interrupt(self) -> None:
         """Stop JARVIS mid-speech: drain queued audio and open mic immediately."""
@@ -1847,6 +1878,14 @@ class JarvisLive:
             # Locked (core/inputlock): this computer's microphone is not
             # listened to at all - not even for the wake word.
             if inputlock.held():
+                return
+            if self._voice_lock.enrolling:
+                if not self.ui.muted:
+                    self._voice_lock.feed(indata, lambda _b: None)
+                    try:
+                        self.ui.set_audio_level(_pcm_level(indata))
+                    except Exception:
+                        pass
                 return
             # ── Wake-word gate ───────────────────────────────────────────────
             # While asleep, the mic audio NEVER goes to Gemini (nothing is
