@@ -89,6 +89,12 @@ class ProfileStoreTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.store.save([])
 
+    def test_save_accepts_2d_numpy_array(self) -> None:
+        rng = np.random.default_rng(19)
+        arr = rng.normal(size=(2, 128)).astype(np.float32)
+        prof = self.store.save(arr)
+        self.assertEqual(len(prof.samples), 2)
+
     def test_clear_removes_file(self) -> None:
         rng = np.random.default_rng(17)
         self.store.save([rng.normal(size=128).astype(np.float32)])

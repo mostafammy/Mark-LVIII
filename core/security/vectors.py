@@ -32,7 +32,7 @@ def cosine(a: np.ndarray | Sequence[float], b: np.ndarray | Sequence[float]) -> 
 
 def centroid(vs: Sequence[np.ndarray | Sequence[float]]) -> np.ndarray:
     """Compute the L2-normalized mean of non-empty embedding vectors."""
-    if not vs:
+    if len(vs) == 0:
         raise ValueError("Cannot compute centroid of an empty vector sequence")
     normalized = np.stack([l2_normalize(v) for v in vs], axis=0)
     mean = np.mean(normalized, axis=0, dtype=np.float32)

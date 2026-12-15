@@ -45,6 +45,33 @@ class CameraReservationTests(unittest.TestCase):
         self.assertIsInstance(evt1, threading.Event)
         self.assertIs(evt1, evt2)
 
+    def test_reserve_camera_not_blocked_by_probe_lock(self) -> None:
+        acquired = threading.Event()
+        release_probe = threading.Event()
+        reserved_done = threading.Event()
+
+        def hold_probe_lock() -> None:
+            with cameras._lock:
+                acquired.set()
+                release_probe.wait(timeout=2.0)
+
+        def probe_reserved() -> None:
+            with cameras.reserve_camera("vision"):
+                assert cameras.camera_reserved()
+            reserved_done.set()
+
+        t = threading.Thread(target=hold_probe_lock, daemon=True)
+        t.start()
+        self.assertTrue(acquired.wait(timeout=1.0))
+        try:
+            rt = threading.Thread(target=probe_reserved, daemon=True)
+            rt.start()
+            self.assertTrue(reserved_done.wait(timeout=0.3))
+            self.assertFalse(cameras.camera_reserved())
+        finally:
+            release_probe.set()
+            t.join(timeout=1.0)
+
     def test_capture_camera_reserves_and_settles_before_open(self) -> None:
         from actions import screen_processor
 

@@ -7,7 +7,7 @@ import threading
 
 from core import cameras, inputlock, paths
 from core.security.face_engine import OpenCvFaceEngine
-from core.security.face_lock_service import FaceLockService, FaceLockSettings
+from core.security.face_lock_service import FaceLockService, FaceLockSettings, _parse_bool
 from core.security.lock_adapter import InputLockAdapter
 from core.security.ports import MonotonicClock
 from core.security.profile_store import ProfileStore
@@ -58,11 +58,21 @@ def _service() -> FaceLockService:
         return _SVC
 
 
+def _on_save(values: dict) -> dict | None:
+    svc = _service()
+    svc.apply_settings(FaceLockSettings.from_plugin_config(values))
+    if isinstance(values, dict) and _parse_bool(values.get("clear_profile"), False):
+        svc.clear_profile()
+        save_plugin_config("face_lock", {"clear_profile": False})
+        return {"clear_profile": False}
+    return None
+
+
 def _settings_action(values: dict) -> tuple[bool, str]:
     try:
         svc = _service()
         svc.apply_settings(FaceLockSettings.from_plugin_config(values))
-        if isinstance(values, dict) and values.get("clear_profile"):
+        if isinstance(values, dict) and _parse_bool(values.get("clear_profile"), False):
             svc.clear_profile()
             save_plugin_config("face_lock", {"clear_profile": False})
             return (True, "Saved face deleted.")
@@ -119,11 +129,12 @@ PLUGIN_SETTINGS = {
         {
             "key": "clear_profile",
             "type": "toggle",
-            "label": "Delete saved face (applied on ENROLL click)",
+            "label": "Delete saved face (applied on SAVE or ENROLL)",
             "default": False,
         },
     ],
     "action": {"label": "ENROLL / RE-ENROLL FACE", "run": _settings_action},
+    "on_save": _on_save,
 }
 
 

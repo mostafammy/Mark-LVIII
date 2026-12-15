@@ -154,6 +154,7 @@ class PluginRegistry:
                 "fields":    rec.settings.get("fields", []),
                 "values":    get_plugin_config(ns),
                 "action":    rec.settings.get("action"),   # optional test/connect button
+                "on_save":   rec.settings.get("on_save"),  # optional post-save hook
             })
         return out
 

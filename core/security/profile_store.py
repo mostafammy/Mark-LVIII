@@ -106,7 +106,7 @@ class ProfileStore:
 
     def save(self, samples: Sequence[np.ndarray]) -> BiometricProfile:
         """Normalize samples, compute centroid, and atomically write with mode 0o600."""
-        if not samples:
+        if len(samples) == 0:
             raise ValueError("Cannot save an empty sample list")
         norm_samples = tuple(
             _to_unit_vector(sample, self.dim, f"samples[{idx}]")

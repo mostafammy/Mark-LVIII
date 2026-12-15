@@ -397,6 +397,141 @@ class FaceLockServiceTests(unittest.TestCase):
         self.assertEqual(decoded.shape[1], 480)
         self.assertEqual(decoded.shape[0], 360)
 
+    def test_watch_step_rechecks_reservation_after_classify(self) -> None:
+        self._enroll_owner()
+        cam = FakeCamera([self.frame])
+        res_ctx = None
+
+        class ReservingEngine(FakeEngine):
+            def detect(self, frame):
+                nonlocal res_ctx
+                res_ctx = cameras.reserve_camera("vision")
+                res_ctx.__enter__()
+                return []
+
+        svc, lock, _, _ = self._make_service(engine=ReservingEngine(), camera=cam)
+        try:
+            self.clock.advance(100.0)
+            svc._watch_step()
+            self.assertTrue(cam.released)
+            self.assertFalse(lock.held_by_me())
+            self.assertEqual(svc.status()["camera"], "reserved")
+        finally:
+            if res_ctx is not None:
+                res_ctx.__exit__(None, None, None)
+
+    def test_watch_step_does_not_lock_if_enrolling_starts_during_classify(self) -> None:
+        self._enroll_owner()
+        cam = FakeCamera([self.frame, self.frame])
+
+        class EnrollingEngine(FakeEngine):
+            def __init__(self, svc_ref):
+                super().__init__([[], []])
+                self.svc_ref = svc_ref
+                self.calls = 0
+
+            def detect(self, frame):
+                self.calls += 1
+                if self.calls == 2:
+                    self.svc_ref[0]._enrolling.set()
+                return []
+
+        svc_box = []
+        svc, lock, _, _ = self._make_service(engine=EnrollingEngine(svc_box), camera=cam)
+        svc_box.append(svc)
+        svc._watch_step()
+        self.clock.advance(100.0)
+        svc._watch_step()
+        self.assertFalse(lock.held_by_me())
+
+    def test_run_loop_releases_camera_before_wait_when_reserved(self) -> None:
+        self._enroll_owner()
+        cam = FakeCamera([self.frame])
+        svc, _, _, _ = self._make_service(camera=cam)
+        svc._camera = cam
+        events: list[tuple[str, bool]] = []
+
+        orig_wait = svc._stop_event.wait
+
+        def spy_wait(timeout=None):
+            events.append(("wait", cam.released))
+            svc._stop_event.set()
+            return True
+
+        svc._stop_event.wait = spy_wait  # type: ignore[method-assign]
+        try:
+            with cameras.reserve_camera("vision"):
+                svc._run_loop()
+            self.assertEqual(events, [("wait", True)])
+        finally:
+            svc._stop_event.wait = orig_wait  # type: ignore[method-assign]
+
+    def test_enroll_does_not_hold_cam_lock_across_capture_loop(self) -> None:
+        face = Face(box=(0, 0, 10, 10), score=0.95)
+        svc_box: list = []
+        observed: list[tuple[bool, str]] = []
+
+        class ProbeCamera(FakeCamera):
+            def read(self):
+                svc_ref = svc_box[0]
+                acquired = svc_ref._cam_lock.acquire(blocking=False)
+                if acquired:
+                    svc_ref._cam_lock.release()
+                observed.append((acquired, svc_ref.status()["camera"]))
+                return super().read()
+
+        cam = ProbeCamera([self.frame] * 20)
+        engine = FakeEngine([[(face, _unit(i))] for i in range(5)])
+        svc, _, _, _ = self._make_service(
+            engine=engine,
+            camera=cam,
+            sleep=lambda dt: self.clock.advance(max(0.6, dt)),
+        )
+        svc_box.append(svc)
+        ok, _ = svc.enroll()
+        self.assertTrue(ok)
+        self.assertTrue(observed)
+        for acquired, cam_state in observed:
+            self.assertTrue(acquired)
+            self.assertEqual(cam_state, "active")
+
+    def test_run_loop_rate_limits_missing_engine_error_log(self) -> None:
+        from core.security.face_lock_service import FaceLockService, FaceLockSettings
+
+        self._enroll_owner()
+        lock = FakeLock(fallback=True)
+        cam = FakeCamera([self.frame] * 10)
+        iters = {"count": 0}
+
+        def failing_engine():
+            raise FileNotFoundError("missing yunet.onnx")
+
+        svc = FaceLockService(
+            engine_factory=failing_engine,
+            store=self.store,
+            lock=lock,
+            clock=self.clock,
+            camera_factory=lambda: cam,
+            settings=FaceLockSettings(),
+            log=self.logs.append,
+            enroll_lock=FakeLock(fallback=False),
+            sleep=lambda _dt: None,
+        )
+
+        def fake_wait(timeout=None):
+            iters["count"] += 1
+            if iters["count"] == 3:
+                self.clock.advance(61.0)
+            if iters["count"] >= 5:
+                svc._stop_event.set()
+                return True
+            return False
+
+        svc._stop_event.wait = fake_wait  # type: ignore[method-assign]
+        svc._run_loop()
+        err_logs = [m for m in self.logs if "missing yunet.onnx" in m]
+        self.assertEqual(len(err_logs), 2, self.logs)
+
 
 class PhoneRelayGuardTests(unittest.TestCase):
     def setUp(self) -> None:

@@ -31,6 +31,12 @@ class VectorTests(unittest.TestCase):
         s = [l2_normalize(np.array([1.0, 0.0])), l2_normalize(np.array([0.0, 1.0]))]
         self.assertAlmostEqual(best_score(s[0], s, centroid(s)), 1.0, places=6)
 
+    def test_centroid_accepts_2d_numpy_array(self) -> None:
+        arr = np.array([[1.0, 0.0], [0.0, 1.0]], dtype=np.float32)
+        c = centroid(arr)
+        self.assertEqual(c.shape, (2,))
+        self.assertAlmostEqual(float(np.linalg.norm(c)), 1.0, places=5)
+
     def test_sensitivity_parse_unknown_defaults_balanced(self) -> None:
         self.assertIs(Sensitivity.parse("weird"), Sensitivity.BALANCED)
         self.assertIs(Sensitivity.parse(None), Sensitivity.BALANCED)

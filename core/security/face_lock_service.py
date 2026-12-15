@@ -24,6 +24,7 @@ _SCAN_STREAK_WINDOW_S = 1.5
 _ENROLL_SAMPLES = 5
 _ENROLL_INTERVAL_S = 0.6
 _ENROLL_TIMEOUT_S = 30.0
+_ERROR_LOG_INTERVAL_S = 60.0
 _PREVIEW_MAX_WIDTH = 480
 _PREVIEW_JPEG_QUALITY = 70
 
@@ -151,6 +152,8 @@ class FaceLockService:
 
         self._owner_streak = 0
         self._first_owner_at: float | None = None
+        self._last_loop_error_at: float | None = None
+        self._last_loop_error_msg: str | None = None
 
         self._monitor = PresenceMonitor(
             clock=self._clock,
@@ -240,6 +243,21 @@ class FaceLockService:
         self._stop_event.set()
         self._release_camera()
 
+    def _log_loop_error(self, exc: Exception) -> None:
+        now = self._clock.now()
+        msg = f"SYS: Face Lock error: {exc}"
+        with self._state_lock:
+            if (
+                self._last_loop_error_at is None
+                or self._last_loop_error_msg != msg
+                or (now - self._last_loop_error_at) >= _ERROR_LOG_INTERVAL_S
+            ):
+                self._last_loop_error_at = now
+                self._last_loop_error_msg = msg
+            else:
+                return
+        self._log(msg)
+
     def _run_loop(self) -> None:
         while not self._stop_event.is_set():
             try:
@@ -257,11 +275,13 @@ class FaceLockService:
                     or not self._auto_lock_enabled()
                     or not self._lock.fallback_available()
                 ):
+                    if cameras.camera_reserved():
+                        self._release_camera()
                     self._stop_event.wait(0.3)
                 else:
                     cameras.yield_requested().wait(0.5)
             except Exception as exc:
-                self._log(f"SYS: Face Lock error: {exc}")
+                self._log_loop_error(exc)
                 self._stop_event.wait(0.5)
 
     def classify(self, frame: np.ndarray) -> Observation:
@@ -372,7 +392,24 @@ class FaceLockService:
             return
 
         frame = self._read_camera_frame()
+        if cameras.camera_reserved():
+            self._release_camera()
+            with self._state_lock:
+                self._camera_unavailable = False
+                self._monitor.observe(Observation.RESERVED)
+            return
+
         obs = Observation.UNAVAILABLE if frame is None else self.classify(frame)
+        if cameras.camera_reserved():
+            self._release_camera()
+            with self._state_lock:
+                self._camera_unavailable = False
+                self._monitor.observe(Observation.RESERVED)
+            return
+
+        if self._enrolling.is_set():
+            self._release_camera()
+            return
 
         with self._state_lock:
             self._camera_unavailable = obs is Observation.UNAVAILABLE
@@ -381,6 +418,8 @@ class FaceLockService:
         if decision is Decision.NOTIFY_CAMERA_PAUSED:
             self._log("SYS: Face Lock — camera unavailable, auto-lock paused.")
         elif decision is Decision.LOCK:
+            if self._enrolling.is_set():
+                return
             self._reset_scan_streak()
             self._lock.hold("FACE LOCK", "Away — locked")
 
@@ -404,93 +443,88 @@ class FaceLockService:
         self._enrolling.set()
         try:
             self._enroll_lock.hold("FACE ENROLLMENT", _ENROLL_PROMPTS[0])
-            with self._cam_lock:
-                if self._camera is not None:
-                    try:
-                        self._camera.release()
-                    except Exception:
-                        pass
-                    self._camera = None
+            self._release_camera()
 
-                try:
-                    engine = self._get_engine()
-                    cam = self._camera_factory()
-                except Exception as exc:
-                    msg = f"Face enrollment failed: {exc}"
-                    self._enroll_lock.show(msg, "bad")
-                    return (False, msg)
+            try:
+                engine = self._get_engine()
+                cam = self._camera_factory()
+            except Exception as exc:
+                msg = f"Face enrollment failed: {exc}"
+                self._enroll_lock.show(msg, "bad")
+                return (False, msg)
 
-                if cam is None:
-                    msg = "No camera available for enrollment."
-                    self._enroll_lock.show(msg, "bad")
-                    return (False, msg)
+            if cam is None:
+                msg = "No camera available for enrollment."
+                self._enroll_lock.show(msg, "bad")
+                return (False, msg)
 
-                samples: list[np.ndarray] = []
-                last_sample_at: float | None = None
-                deadline = self._clock.now() + _ENROLL_TIMEOUT_S
-                last_failure = "Timed out waiting for a clear face."
+            samples: list[np.ndarray] = []
+            last_sample_at: float | None = None
+            deadline = self._clock.now() + _ENROLL_TIMEOUT_S
+            last_failure = "Timed out waiting for a clear face."
 
-                while len(samples) < _ENROLL_SAMPLES and not self._stop_event.is_set():
-                    now = self._clock.now()
-                    if now >= deadline:
-                        break
+            while len(samples) < _ENROLL_SAMPLES and not self._stop_event.is_set():
+                now = self._clock.now()
+                if now >= deadline:
+                    break
 
-                    frame = cam.read()
-                    if frame is None:
-                        last_failure = "Camera unavailable during enrollment."
-                        self._enroll_lock.show("Waiting for camera...", "busy")
-                        self._sleep(0.1)
-                        continue
+                frame = cam.read()
+                if frame is None:
+                    last_failure = "Camera unavailable during enrollment."
+                    self._enroll_lock.show("Waiting for camera...", "busy")
+                    self._sleep(0.1)
+                    continue
 
-                    jpeg = _encode_jpeg(frame)
-                    if jpeg:
-                        self._enroll_lock.frame(jpeg)
+                jpeg = _encode_jpeg(frame)
+                if jpeg:
+                    self._enroll_lock.frame(jpeg)
 
-                    if last_sample_at is not None and (now - last_sample_at) < _ENROLL_INTERVAL_S:
-                        self._sleep(min(0.1, _ENROLL_INTERVAL_S - (now - last_sample_at)))
-                        continue
+                if last_sample_at is not None and (now - last_sample_at) < _ENROLL_INTERVAL_S:
+                    self._sleep(min(0.1, _ENROLL_INTERVAL_S - (now - last_sample_at)))
+                    continue
 
-                    faces = engine.detect(frame)
-                    if len(faces) == 0:
-                        last_failure = "Timed out — no face detected."
-                        self._enroll_lock.show(
-                            f"No face detected — sample {len(samples) + 1}/{_ENROLL_SAMPLES}",
-                            "bad",
-                        )
-                        self._sleep(0.1)
-                        continue
+                faces = engine.detect(frame)
+                if len(faces) == 0:
+                    last_failure = "Timed out — no face detected."
+                    self._enroll_lock.show(
+                        f"No face detected — sample {len(samples) + 1}/{_ENROLL_SAMPLES}",
+                        "bad",
+                    )
+                    self._sleep(0.1)
+                    continue
 
-                    if len(faces) > 1:
-                        last_failure = "Multiple faces detected — only you should be in view."
-                        self._enroll_lock.show(
-                            "Multiple faces in view — only you should be visible",
-                            "bad",
-                        )
-                        self._sleep(0.1)
-                        continue
+                if len(faces) > 1:
+                    last_failure = "Multiple faces detected — only you should be in view."
+                    self._enroll_lock.show(
+                        "Multiple faces in view — only you should be visible",
+                        "bad",
+                    )
+                    self._sleep(0.1)
+                    continue
 
-                    emb = engine.embed(frame, faces[0])
-                    samples.append(emb)
-                    last_sample_at = self._clock.now()
-                    if len(samples) < _ENROLL_SAMPLES:
-                        self._enroll_lock.show(_ENROLL_PROMPTS[len(samples)], "busy")
+                emb = engine.embed(frame, faces[0])
+                samples.append(emb)
+                last_sample_at = self._clock.now()
+                if len(samples) < _ENROLL_SAMPLES:
+                    self._enroll_lock.show(_ENROLL_PROMPTS[len(samples)], "busy")
 
-                if len(samples) == _ENROLL_SAMPLES:
-                    profile = self._store.save(samples)
-                    with self._state_lock:
-                        self._profile = profile
-                        self._monitor.reset()
-                    self._enroll_lock.show("Face enrolled!", "ok")
-                    return (True, "Face enrolled (5 samples saved).")
+            if len(samples) == _ENROLL_SAMPLES:
+                profile = self._store.save(samples)
+                with self._state_lock:
+                    self._profile = profile
+                    self._monitor.reset()
+                self._enroll_lock.show("Face enrolled!", "ok")
+                return (True, "Face enrolled (5 samples saved).")
 
-                self._enroll_lock.show(last_failure, "bad")
-                return (False, last_failure)
+            self._enroll_lock.show(last_failure, "bad")
+            return (False, last_failure)
         finally:
             if cam is not None:
                 try:
                     cam.release()
                 except Exception:
                     pass
+            self._release_camera()
             self._enrolling.clear()
             self._enroll_lock.release()
             self._enroll_mutex.release()
@@ -530,11 +564,14 @@ class FaceLockService:
             armed = self._monitor.armed
             cam_unavailable = self._camera_unavailable
 
+        with self._cam_lock:
+            cam_active = self._camera is not None
+
         if cameras.camera_reserved():
             camera_state = "reserved"
         elif cam_unavailable:
             camera_state = "unavailable"
-        elif self._camera is not None:
+        elif cam_active or self._enrolling.is_set():
             camera_state = "active"
         else:
             camera_state = "idle"

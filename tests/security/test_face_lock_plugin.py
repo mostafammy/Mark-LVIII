@@ -61,10 +61,55 @@ class FaceLockPluginTests(unittest.TestCase):
         fake_svc = MagicMock()
         fake_svc.enroll.return_value = (True, "Face enrolled (5 samples saved).")
         with patch.object(face_lock, "_service", return_value=fake_svc):
-            ok, msg = face_lock._settings_action({"clear_profile": False, "sensitivity": "Strict"})
+            ok, msg = face_lock._settings_action({"clear_profile": "false", "sensitivity": "Strict"})
         self.assertTrue(ok)
         self.assertIn("enrolled", msg.lower())
+        fake_svc.clear_profile.assert_not_called()
         fake_svc.enroll.assert_called_once_with()
+
+    def test_settings_schemas_and_overlay_on_save_applies_live(self) -> None:
+        from PyQt6.QtWidgets import QApplication
+        from gui.overlays import PluginSettingsOverlay
+        from memory import config_manager
+
+        app = QApplication.instance() or QApplication([])
+        rec = plugin_loader._validate(face_lock, "face_lock.py")
+        reg = plugin_loader.PluginRegistry({"face_lock": rec}, logger=lambda _m: None)
+        with (
+            patch.object(plugin_loader, "get_plugin_enabled", return_value=True),
+            patch.object(plugin_loader, "get_plugin_config", return_value={"auto_lock_enabled": True}),
+        ):
+            schemas = reg.settings_schemas()
+
+        self.assertEqual(len(schemas), 1)
+        self.assertTrue(callable(schemas[0].get("on_save")))
+
+        fake_svc = MagicMock()
+        saved_calls: list[tuple[str, dict]] = []
+
+        def fake_save(ns: str, vals: dict) -> None:
+            saved_calls.append((ns, dict(vals)))
+
+        ov = PluginSettingsOverlay(schemas)
+        try:
+            ov._widgets[("face_lock", "auto_lock_enabled")].setChecked(False)
+            ov._widgets[("face_lock", "clear_profile")].setChecked(True)
+            with (
+                patch.object(face_lock, "_service", return_value=fake_svc),
+                patch.object(face_lock, "save_plugin_config", side_effect=fake_save),
+                patch.object(config_manager, "save_plugin_config", side_effect=fake_save),
+            ):
+                ov._save_all()
+                app.processEvents()
+
+            fake_svc.apply_settings.assert_called_once()
+            applied = fake_svc.apply_settings.call_args[0][0]
+            self.assertFalse(applied.auto_lock_enabled)
+            fake_svc.clear_profile.assert_called_once_with()
+            self.assertFalse(ov._widgets[("face_lock", "clear_profile")].isChecked())
+            self.assertIn(("face_lock", {"clear_profile": False}), saved_calls)
+        finally:
+            ov.deleteLater()
 
 
 if __name__ == "__main__":

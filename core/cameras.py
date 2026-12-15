@@ -630,6 +630,7 @@ def in_use_by() -> str:
 
 # ── foreground camera reservation ────────────────────────────────────────────
 
+_reserve_lock = threading.Lock()
 _reserve_count = 0
 _yield_evt = threading.Event()
 
@@ -638,13 +639,13 @@ _yield_evt = threading.Event()
 def reserve_camera(owner: str) -> Iterator[None]:
     """Claim the webcam for foreground use, signaling background watchers to yield."""
     global _reserve_count
-    with _lock:
+    with _reserve_lock:
         _reserve_count += 1
         _yield_evt.set()
     try:
         yield
     finally:
-        with _lock:
+        with _reserve_lock:
             _reserve_count = max(0, _reserve_count - 1)
             if _reserve_count == 0:
                 _yield_evt.clear()
@@ -652,7 +653,7 @@ def reserve_camera(owner: str) -> Iterator[None]:
 
 def camera_reserved() -> bool:
     """True while any foreground caller holds a camera reservation."""
-    with _lock:
+    with _reserve_lock:
         return _reserve_count > 0
 
 
