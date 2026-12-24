@@ -1,6 +1,7 @@
 import os
 import shutil
 import platform
+import subprocess
 from pathlib import Path
 from datetime import datetime
 
@@ -65,14 +66,15 @@ def _undo_write(target: Path, previous: str | None):
     return _fn
 
 
-def _restore_from_trash(original: Path) -> str:
+def _restore_from_trash(original: Path, trashed_path: Path | None = None) -> str:
     """Best-effort undelete.
 
     delete_file uses send2trash, which is the right call: the file lands in the
-    Recycle Bin / Trash where the person can also find it themselves. Getting it
-    back out again is shell work and only reliable on Windows, where pywin32 is
-    already a dependency. Everywhere else this says where the file is instead of
-    pretending it failed — the file is not lost either way."""
+    Recycle Bin / Trash where the person can also find it themselves. On Windows
+    we invoke the Recycle Bin UNDELETE verb via pywin32; on macOS we restore the
+    tracked ~/.Trash entry directly when it is still present and the original
+    path has not been recreated. Everywhere else this says where the file is
+    instead of pretending it failed — the file is not lost either way."""
     if _OS == "Windows":
         try:
             import win32com.client
@@ -86,6 +88,23 @@ def _restore_from_trash(original: Path) -> str:
                         return f"'{original.name}' restored from the Recycle Bin."
         except Exception as e:
             print(f"[file] Recycle Bin restore failed: {e}")
+    elif _OS == "Darwin":
+        if trashed_path is not None and trashed_path.exists():
+            if original.exists():
+                return (
+                    f"Cannot restore '{original.name}': a file already exists at "
+                    f"'{original}'. Left both files intact."
+                )
+            try:
+                original.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(trashed_path), str(original))
+                return f"'{original.name}' restored from Trash."
+            except Exception as e:
+                print(f"[file] Trash restore failed: {e}")
+        return (
+            f"'{original.name}' is in the Trash — I could not pull it back "
+            f"automatically, but it is there and can be restored by hand."
+        )
     return (f"'{original.name}' is in the Recycle Bin — I could not pull it back "
             f"automatically, but it is there and can be restored by hand.")
 
@@ -182,6 +201,36 @@ def _format_size(b: int) -> str:
             return f"{b:.1f} {unit}"
         b /= 1024
     return f"{b:.1f} TB"
+
+def _find_new_trash_entry(
+    trash_dir: Path,
+    before_names: set[str],
+    original: Path,
+) -> Path | None:
+    """Identify the entry added to macOS ~/.Trash immediately after send2trash."""
+    try:
+        if not trash_dir.is_dir():
+            return None
+        new_entries = [p for p in trash_dir.iterdir() if p.name not in before_names]
+    except OSError:
+        return None
+    if not new_entries:
+        return None
+    exact = [p for p in new_entries if p.name == original.name]
+    if exact:
+        return exact[0]
+    stem_matches = [p for p in new_entries if p.name.startswith(original.stem)]
+    if stem_matches:
+        if len(stem_matches) == 1:
+            return stem_matches[0]
+        try:
+            return max(stem_matches, key=lambda p: p.stat().st_mtime)
+        except OSError:
+            return stem_matches[0]
+    if len(new_entries) == 1:
+        return new_entries[0]
+    return None
+
 
 def _safe_trash(target: Path) -> str:
 
@@ -283,11 +332,22 @@ def delete_file(path: str, name: str = "") -> str:
         if target.resolve() in {p.resolve() for p in protected}:
             return f"Protected directory, cannot delete: {target.name}"
 
+        trash_dir = Path.home() / ".Trash"
+        before_trash: set[str] | None = None
+        if _OS == "Darwin":
+            try:
+                before_trash = {p.name for p in trash_dir.iterdir()} if trash_dir.is_dir() else set()
+            except OSError:
+                before_trash = None
+
         original = target.resolve()
         result   = _safe_trash(target)
         if result.startswith("Moved to Trash"):
+            trashed_path: Path | None = None
+            if _OS == "Darwin" and before_trash is not None:
+                trashed_path = _find_new_trash_entry(trash_dir, before_trash, original)
             push_undo(f"deleted {original.name}",
-                      lambda p=original: _restore_from_trash(p))
+                      lambda p=original, tp=trashed_path: _restore_from_trash(p, tp))
         return result
 
     except PermissionError:
@@ -450,6 +510,67 @@ def write_file(path: str, name: str = "", content: str = "",
         return f"Could not write file: {e}"
 
 
+def _escape_spotlight(value: str) -> str:
+    """Escape Spotlight MDQuery metacharacters and strip control characters."""
+    cleaned = value.replace("\x00", "").replace("\r", "").replace("\n", "")
+    for ch in ("\\", "'", '"', "*", "?"):
+        cleaned = cleaned.replace(ch, "\\" + ch)
+    return cleaned
+
+
+def _mdfind_files(
+    search_path: Path,
+    name: str,
+    extension: str,
+    max_results: int,
+) -> list[Path] | None:
+    """Query macOS Spotlight via /usr/bin/mdfind; return None to trigger fallback."""
+    clauses: list[str] = []
+    if name:
+        clauses.append(f"kMDItemFSName == '*{_escape_spotlight(name)}*'cd")
+    if extension:
+        ext = extension if extension.startswith(".") else f".{extension}"
+        clauses.append(f"kMDItemFSName == '*{_escape_spotlight(ext)}'cd")
+    if not clauses:
+        clauses.append("kMDItemFSName == '*'")
+
+    query = " && ".join(clauses)
+    cmd = ["/usr/bin/mdfind", "-onlyin", str(search_path), query]
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=4.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+    if proc.returncode != 0:
+        return None
+
+    matched: list[Path] = []
+    for raw_line in proc.stdout.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        candidate = Path(line)
+        try:
+            if not _is_safe_path(candidate) or not candidate.is_file():
+                continue
+        except OSError:
+            continue
+        if extension and candidate.suffix.lower() != extension.lower():
+            continue
+        if name and name.lower() not in candidate.name.lower():
+            continue
+        matched.append(candidate)
+        if len(matched) >= max_results:
+            break
+    return matched
+
+
 def find_files(name: str = "", extension: str = "",
                path: str = "home", max_results: int = 20) -> str:
     try:
@@ -459,26 +580,37 @@ def find_files(name: str = "", extension: str = "",
         if not search_path.exists():
             return f"Search path not found: {path}"
 
-        results    = []
-        dir_count  = 0
-        max_dirs   = 500  # performance + safety limit
+        items: list[Path] | None = None
+        if _OS == "Darwin":
+            items = _mdfind_files(search_path, name, extension, max_results)
 
-        for item in search_path.rglob("*"):
-            if item.is_dir():
-                dir_count += 1
-                if dir_count > max_dirs:
+        if items is None:
+            items = []
+            dir_count = 0
+            max_dirs = 500  # performance + safety limit
+            for item in search_path.rglob("*"):
+                if item.is_dir():
+                    dir_count += 1
+                    if dir_count > max_dirs:
+                        break
+                    continue
+                if not item.is_file():
+                    continue
+                if extension and item.suffix.lower() != extension.lower():
+                    continue
+                if name and name.lower() not in item.name.lower():
+                    continue
+                items.append(item)
+                if len(items) >= max_results:
                     break
+
+        results = []
+        for item in items[:max_results]:
+            try:
+                size = _format_size(item.stat().st_size)
+            except OSError:
                 continue
-            if not item.is_file():
-                continue
-            if extension and item.suffix.lower() != extension.lower():
-                continue
-            if name and name.lower() not in item.name.lower():
-                continue
-            size = _format_size(item.stat().st_size)
             results.append(f"📄 {item.name} ({size}) — {item.parent}")
-            if len(results) >= max_results:
-                break
 
         if not results:
             query = name or extension or "files"
