@@ -227,8 +227,6 @@ def _find_new_trash_entry(
             return max(stem_matches, key=lambda p: p.stat().st_mtime)
         except OSError:
             return stem_matches[0]
-    if len(new_entries) == 1:
-        return new_entries[0]
     return None
 
 

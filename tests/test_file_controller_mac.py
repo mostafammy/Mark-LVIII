@@ -248,6 +248,50 @@ class FileControllerMacTests(unittest.TestCase):
         self.assertIn("linux_note.txt", out)
         self.assertIn("Recycle Bin", restore_msg)
 
+    def test_find_new_trash_entry_ignores_unrelated_single_entry(self) -> None:
+        home = self.tmp_path / "home"
+        trash = home / ".Trash"
+        docs = home / "Documents"
+        external_trash = self.tmp_path / "external_volume_trash"
+        trash.mkdir(parents=True)
+        docs.mkdir(parents=True)
+        external_trash.mkdir(parents=True)
+
+        original = docs / "budget.csv"
+        original.write_text("my budget", encoding="utf-8")
+        unrelated = trash / "other_unrelated.png"
+
+        self.assertIsNone(
+            fc._find_new_trash_entry(trash, set(), original)
+        )
+        unrelated.write_text("not budget", encoding="utf-8")
+        self.assertIsNone(
+            fc._find_new_trash_entry(trash, set(), original)
+        )
+
+        # Also verify end-to-end delete_file + undo_last never touches the unrelated entry
+        unrelated.unlink()
+
+        def fake_send2trash_other_volume(path_str: str) -> None:
+            shutil.move(path_str, str(external_trash / "budget.csv"))
+            unrelated.write_text("unrelated file", encoding="utf-8")
+
+        with patch.object(fc, "_OS", "Darwin"), \
+             patch.object(fc, "_SAFE_ROOTS", [home]), \
+             patch.object(fc, "_SEND2TRASH", True), \
+             patch.object(Path, "home", return_value=home), \
+             patch("actions.file_controller.send2trash.send2trash", side_effect=fake_send2trash_other_volume):
+            del_msg = fc.delete_file(str(original))
+
+        self.assertIn("Moved to Trash", del_msg)
+        with patch.object(fc, "_OS", "Darwin"):
+            undo_msg = undo_mod.undo_last()
+
+        self.assertFalse(original.exists())
+        self.assertTrue(unrelated.exists())
+        self.assertEqual(unrelated.read_text(encoding="utf-8"), "unrelated file")
+        self.assertIn("could not pull it back", undo_msg.lower())
+
 
 if __name__ == "__main__":
     unittest.main()
