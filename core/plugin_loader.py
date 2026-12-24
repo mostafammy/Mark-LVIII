@@ -153,8 +153,9 @@ class PluginRegistry:
                 "title":     rec.settings.get("title") or rec.name,
                 "fields":    rec.settings.get("fields", []),
                 "values":    get_plugin_config(ns),
-                "action":    rec.settings.get("action"),   # optional test/connect button
-                "on_save":   rec.settings.get("on_save"),  # optional post-save hook
+                "action":        rec.settings.get("action"),        # optional test/connect button
+                "on_save":       rec.settings.get("on_save"),       # optional post-save hook
+                "before_change": rec.settings.get("before_change"), # optional Qt-thread pre-flight guard
             })
         return out
 

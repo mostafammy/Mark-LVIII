@@ -16,8 +16,9 @@ palette at paint time, so it re-themes for free.
 """
 from __future__ import annotations
 
-from PyQt6.QtCore import QPointF, QRectF
+from PyQt6.QtCore import QPointF, QRectF, Qt
 from PyQt6.QtGui import QColor, QFont, QPolygonF
+from PyQt6.QtWidgets import QApplication
 
 from gui.theme import C
 
@@ -146,3 +147,36 @@ def scroll_css() -> str:
         QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; border: none; }}
         QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ background: transparent; }}
         QScrollBar:horizontal {{ height: 0; }}"""
+
+
+def menu_css() -> str:
+    return (
+        f"QMenu {{ background: {C.DARK}; color: {C.TEXT}; "
+        f"border: 1px solid {C.BORDER_B}; padding: 4px; }}"
+        f"QMenu::item {{ padding: 6px 18px; }}"
+        f"QMenu::item:selected {{ background: {C.PRI_DIM}; color: {C.WHITE}; }}"
+        f"QMenu::item:disabled {{ color: {C.TEXT_DIM}; }}"
+        f"QMenu::separator {{ height: 1px; background: {C.BORDER}; margin: 4px 8px; }}"
+    )
+
+
+def make_selectable(label):
+    """Enable mouse text selection on a text-bearing QLabel without taking Tab focus."""
+    label.setTextInteractionFlags(
+        label.textInteractionFlags() | Qt.TextInteractionFlag.TextSelectableByMouse
+    )
+    return label
+
+
+def copy_to_clipboard(text: str) -> bool:
+    """Copy non-empty text to the system clipboard."""
+    if not text:
+        return False
+    app = QApplication.instance()
+    if app is None:
+        return False
+    cb = app.clipboard()
+    if cb is None:
+        return False
+    cb.setText(text)
+    return True

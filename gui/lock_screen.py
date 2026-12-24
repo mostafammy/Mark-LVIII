@@ -21,7 +21,7 @@ from core.qt.QtWidgets import (QHBoxLayout, QLabel, QLineEdit, QPushButton, QSiz
 
 from core import i18n, inputlock
 from core.i18n import t
-from gui.style import hud_font
+from gui.style import hud_font, make_selectable
 from gui.theme import C
 
 _TONE = {"idle": "TEXT", "busy": "ACC2", "ok": "GREEN", "bad": "RED"}
@@ -67,7 +67,7 @@ class LockScreen(QWidget):
         self._badge.setStyleSheet(f"color: {C.ACC}; background: transparent; letter-spacing: 4px;")
         lay.addWidget(self._badge)
 
-        self._title = QLabel()
+        self._title = make_selectable(QLabel())
         self._title.setFont(hud_font(17, QFont.Weight.Bold))
         self._title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._title.setWordWrap(True)
@@ -81,11 +81,24 @@ class LockScreen(QWidget):
         self._view.setStyleSheet("background: transparent;")
         lay.addWidget(self._view, 1)
 
-        self._line = QLabel()
+        self._line = make_selectable(QLabel())
         self._line.setFont(hud_font(12, QFont.Weight.Bold))
         self._line.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._line.setWordWrap(True)
         lay.addWidget(self._line)
+
+        self._scan_btn = QPushButton(t("ui.lock.scan_face"))
+        self._scan_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._scan_btn.setFont(hud_font(8, QFont.Weight.Bold))
+        self._scan_btn.setFixedHeight(30)
+        self._scan_btn.setStyleSheet(
+            f"QPushButton {{ background: {C.PRI_GHO}; color: {C.PRI}; "
+            f"border: 1px solid {C.PRI}; border-radius: 3px; padding: 0 18px; }}"
+            f"QPushButton:hover {{ border: 1px solid {C.TEXT}; }}"
+        )
+        self._scan_btn.clicked.connect(self._request_wake)
+        self._scan_btn.hide()
+        lay.addWidget(self._scan_btn, 0, Qt.AlignmentFlag.AlignCenter)
 
         # The way back in: a link, then the key's field.
         self._other = QPushButton(t("ui.lock.other_way"))
@@ -125,7 +138,7 @@ class LockScreen(QWidget):
         self._key_row.hide()
         lay.addWidget(self._key_row)
 
-        self._key_msg = QLabel()
+        self._key_msg = make_selectable(QLabel())
         self._key_msg.setFont(hud_font(8))
         self._key_msg.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._key_msg.setStyleSheet(f"color: {C.RED}; background: transparent;")
@@ -153,8 +166,10 @@ class LockScreen(QWidget):
         self._line.setStyleSheet(f"color: {color}; background: transparent;")
         locked = bool(self._state.get("fallback"))
         self._badge.setVisible(locked)
+        self._scan_btn.setVisible(locked and self._pixmap is None)
         self._other.setVisible(locked and not self._key_row.isVisible())
         if not locked:
+            self._scan_btn.hide()
             self._key_row.hide()
             self._key_msg.hide()
         self._learn(self._state.get("title"), self._state.get("line"))
@@ -162,14 +177,22 @@ class LockScreen(QWidget):
             self._cover()
 
     def _on_frame(self, data: bytes) -> None:
+        if not data:
+            self._pixmap = None
+            self._view.clear()
+            if self._state.get("fallback"):
+                self._scan_btn.show()
+            return
         px = QPixmap()
         if px.loadFromData(data):
             self._pixmap = px
+            self._scan_btn.hide()
             self._fit()
 
     def _on_hide(self) -> None:
         self._raiser.stop()
         self.hide()
+        self._scan_btn.hide()
         self._key.clear()
         self._key_row.hide()
         self._key_msg.hide()
@@ -285,5 +308,15 @@ class LockScreen(QWidget):
         self._key_msg.setText(t("ui.lock.wait", seconds=wait) if wait else t("ui.lock.wrong"))
         self._key_msg.show()
 
+    def _request_wake(self) -> None:
+        inputlock.request_wake()
+
+    def mousePressEvent(self, e):
+        if self._state.get("fallback") and not self._key.hasFocus():
+            self._request_wake()
+        super().mousePressEvent(e)
+
     def keyPressEvent(self, e):
+        if self._state.get("fallback") and not self._key.hasFocus():
+            self._request_wake()
         e.accept()                                       # nothing passes to the window

@@ -18,7 +18,7 @@ from PyQt6.QtWidgets import (
 
 from core.security.sensitivity import Sensitivity
 from gui.overlays import _HudOverlay, _framed
-from gui.style import btn_css, hud_font
+from gui.style import btn_css, hud_font, make_selectable
 from gui.theme import C
 
 
@@ -37,13 +37,29 @@ class VoiceLockOverlay(_HudOverlay):
     _install_done = pyqtSignal(bool, str)
     closed = pyqtSignal()
 
-    def __init__(self, service, parent=None) -> None:
+    def __init__(
+        self,
+        service,
+        parent=None,
+        *,
+        target_person: dict | None = None,
+        pin_check=None,
+        on_log=None,
+    ) -> None:
         super().__init__(parent)
         self._service = service
+        self._target_person = (
+            dict(target_person)
+            if isinstance(target_person, dict) and target_person.get("person_id") not in (None, "", "owner")
+            else None
+        )
+        self._pin_check = pin_check
+        self._on_log = on_log
         self._session = None
         self._busy = False
         self._installing = False
         self._clear_armed = False
+        self._enrolled_done = False
 
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setStyleSheet(f"""
@@ -71,7 +87,12 @@ class VoiceLockOverlay(_HudOverlay):
         lay.setContentsMargins(20, 16, 20, 16)
         lay.setSpacing(8)
 
-        hdr = QLabel("🔐  VOICE LOCK")
+        title_text = (
+            f"🔐  ENROLLING VOICE FOR {str(self._target_person.get('name') or 'PERSON').upper()}"
+            if self._target_person is not None
+            else "🔐  VOICE LOCK"
+        )
+        hdr = QLabel(title_text)
         hdr.setFont(hud_font(12, QFont.Weight.Bold))
         hdr.setStyleSheet(f"color: {C.PRI}; background: transparent;")
         lay.addWidget(hdr)
@@ -82,7 +103,7 @@ class VoiceLockOverlay(_HudOverlay):
         lay.addWidget(sep)
 
         # ── Status & Install ─────────────────────────────────────────────────
-        self._status_lbl = QLabel("")
+        self._status_lbl = make_selectable(QLabel(""))
         self._status_lbl.setFont(hud_font(9, QFont.Weight.Bold))
         self._status_lbl.setStyleSheet(f"color: {C.TEXT}; background: transparent;")
         lay.addWidget(self._status_lbl)
@@ -110,6 +131,7 @@ class VoiceLockOverlay(_HudOverlay):
         sens_cap.setFont(hud_font(8))
         sens_cap.setStyleSheet(f"color: {C.TEXT_DIM}; background: transparent;")
         ctrl_row.addWidget(sens_cap)
+        self._sens_cap = sens_cap
 
         self._sens_combo = QComboBox()
         self._sens_combo.addItems(["Standard", "Balanced", "Strict"])
@@ -154,7 +176,7 @@ class VoiceLockOverlay(_HudOverlay):
         hdr_row.addWidget(self._step_lbl)
         elay.addLayout(hdr_row)
 
-        self._prompt_lbl = QLabel(f'"{self.PROMPTS[0]}"')
+        self._prompt_lbl = make_selectable(QLabel(f'"{self.PROMPTS[0]}"'))
         self._prompt_lbl.setWordWrap(True)
         self._prompt_lbl.setFont(hud_font(10))
         self._prompt_lbl.setStyleSheet(
@@ -204,7 +226,7 @@ class VoiceLockOverlay(_HudOverlay):
         lay.addWidget(enroll_box)
 
         # ── Feedback ─────────────────────────────────────────────────────────
-        self._feedback_lbl = QLabel("")
+        self._feedback_lbl = make_selectable(QLabel(""))
         self._feedback_lbl.setWordWrap(True)
         self._feedback_lbl.setFont(hud_font(8))
         self._feedback_lbl.setStyleSheet(f"color: {C.TEXT_DIM}; background: transparent;")
@@ -260,8 +282,14 @@ class VoiceLockOverlay(_HudOverlay):
             self._status_lbl.setText("STATUS: OFF")
             self._status_lbl.setStyleSheet(f"color: {C.TEXT_MED}; background: transparent;")
 
-        self._install_btn.setVisible(not ready)
-        self._install_btn.setEnabled((not ready) and (not self._installing))
+        self._install_btn.setVisible((not ready) and self._target_person is None)
+        self._install_btn.setEnabled((not ready) and (not self._installing) and self._target_person is None)
+
+        is_enroll_only = self._target_person is not None
+        self._toggle_btn.setVisible(not is_enroll_only)
+        self._sens_cap.setVisible(not is_enroll_only)
+        self._sens_combo.setVisible(not is_enroll_only)
+        self._clear_btn.setVisible(not is_enroll_only)
 
         self._toggle_btn.setEnabled((active or (ready and enrolled)) and (not self._busy))
         self._toggle_btn.setText("VOICE LOCK: ON" if active else "VOICE LOCK: OFF")
@@ -339,10 +367,20 @@ class VoiceLockOverlay(_HudOverlay):
 
     # ── Toggle & sensitivity ─────────────────────────────────────────────────
 
+    def _require_pin(self) -> bool:
+        if self._target_person is not None or not callable(self._pin_check):
+            return True
+        if self._pin_check():
+            return True
+        self._set_feedback("Owner PIN required.", C.RED)
+        return False
+
     def _toggle_enabled(self) -> None:
         self._disarm_clear()
         st = self._service.status()
         if st.get("active"):
+            if not self._require_pin():
+                return
             self._service.set_enabled(False)
         elif st.get("ready") and st.get("enrolled"):
             self._service.set_enabled(True)
@@ -352,6 +390,9 @@ class VoiceLockOverlay(_HudOverlay):
 
     def _on_sensitivity_changed(self, label: str) -> None:
         self._disarm_clear()
+        if not self._require_pin():
+            self._refresh_ui()
+            return
         sens = Sensitivity.parse(label)
         self._service.set_sensitivity(sens)
         self._set_feedback(f"Sensitivity set to {label}.", C.TEXT_MED)
@@ -363,7 +404,21 @@ class VoiceLockOverlay(_HudOverlay):
             return
         self._disarm_clear()
         if self._session is None:
-            self._session = self._service.begin_enrollment()
+            try:
+                if self._target_person is not None:
+                    self._session = self._service.begin_enrollment(
+                        person_id=self._target_person["person_id"],
+                        name=self._target_person.get("name", "Guest"),
+                        role=self._target_person.get("role", "guest"),
+                        expires_at=self._target_person.get("expires_at"),
+                        session_only=bool(self._target_person.get("session_only", False)),
+                        notes=self._target_person.get("notes"),
+                    )
+                else:
+                    self._session = self._service.begin_enrollment()
+            except Exception as exc:
+                self._set_feedback(str(exc), C.RED)
+                return
             self._meter_timer.start()
 
         session = self._session
@@ -400,6 +455,7 @@ class VoiceLockOverlay(_HudOverlay):
             self._meter_timer.stop()
             self._meter.setValue(0)
             self._session = None
+            self._enrolled_done = True
             self._set_feedback(msg, C.GREEN)
         elif ok:
             self._set_feedback(f"{msg} Read the next phrase and click RECORD.", C.GREEN)
@@ -453,6 +509,10 @@ class VoiceLockOverlay(_HudOverlay):
             self._apply_clear_btn_style()
             self._set_feedback("Click CONFIRM CLEAR again to remove your voiceprint.", C.AMB)
             return
+        if not self._require_pin():
+            self._clear_armed = False
+            self._apply_clear_btn_style()
+            return
         self._clear_armed = False
         self._service.clear_profile()
         self._set_feedback("Voiceprint cleared.", C.TEXT_MED)
@@ -460,7 +520,22 @@ class VoiceLockOverlay(_HudOverlay):
 
     # ── Close / hide teardown ────────────────────────────────────────────────
 
+    def _warn_incomplete_non_owner(self) -> None:
+        if self._target_person is None or self._enrolled_done:
+            return
+        try:
+            active = bool(self._service.status().get("active"))
+        except Exception:
+            active = False
+        if active and callable(self._on_log):
+            tname = self._target_person.get("name", "Guest")
+            self._on_log(
+                f"SYS: {tname}'s face may be saved, but Voice Lock is ON so "
+                f"{tname} cannot speak until voice is enrolled."
+            )
+
     def _do_close(self) -> None:
+        self._warn_incomplete_non_owner()
         self._cancel_enrollment()
         was_visible = self.isVisible()
         self.hide()
@@ -468,6 +543,7 @@ class VoiceLockOverlay(_HudOverlay):
             self.closed.emit()
 
     def hideEvent(self, e) -> None:
+        self._warn_incomplete_non_owner()
         self._disarm_clear()
         self._cancel_enrollment()
         super().hideEvent(e)

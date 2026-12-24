@@ -645,7 +645,8 @@ class AppearanceOverlay(QFrame):
                 h.addWidget(b, 1)
             row(label, box)
 
-        toggles((("parallax", "PARALLAX"), ("scanlines", "SCANLINES"), ("boot", "START-UP")),
+        toggles((("parallax", "PARALLAX"), ("scanlines", "SCANLINES"),
+                 ("boot", "START-UP"), ("cursor_glow", "CURSOR GLOW")),
                 "EFFECTS", lambda k: bool(LOOK.get(k, True)), self._set)
         toggles((("systems", "SYSTEMS"), ("windows", "APPS"), ("network", "NETWORK"),
                  ("status", "STATUS"), ("tasks", "TASKS")),

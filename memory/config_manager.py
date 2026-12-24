@@ -709,6 +709,7 @@ UI_LOOK_DEFAULTS = {
     "parallax": True,
     "scanlines": True,
     "boot": True,
+    "cursor_glow": True,
     "modules": {"systems": True, "windows": True, "network": True,
                 "status": True, "tasks": True},
 }

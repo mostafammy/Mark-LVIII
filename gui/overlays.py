@@ -40,7 +40,7 @@ from gui.theme import (
     qcol,
 )
 
-from gui.style import hud_font, scroll_css
+from gui.style import hud_font, make_selectable, scroll_css
 
 
 class SetupOverlay(QWidget):
@@ -68,7 +68,7 @@ class SetupOverlay(QWidget):
 
         def _lbl(txt, font_size=9, bold=False, color=C.PRI,
                  align=Qt.AlignmentFlag.AlignCenter):
-            w = QLabel(txt)
+            w = make_selectable(QLabel(txt))
             w.setAlignment(align)
             w.setFont(hud_font(font_size,
                             QFont.Weight.Bold if bold else QFont.Weight.Normal))
@@ -304,7 +304,7 @@ class CustomizeOverlay(QWidget):
         lay.setSpacing(8)
 
         def _lbl(txt, fs=9, bold=False, color=C.PRI, align=Qt.AlignmentFlag.AlignCenter):
-            w = QLabel(txt); w.setAlignment(align)
+            w = make_selectable(QLabel(txt)); w.setAlignment(align)
             w.setFont(hud_font(fs,
                             QFont.Weight.Bold if bold else QFont.Weight.Normal))
             w.setStyleSheet(f"color: {color}; background: transparent;")
@@ -544,7 +544,7 @@ class PluginManagerOverlay(QWidget):
         lay.addWidget(sep)
 
         if not plugins:
-            empty = QLabel("No plugins found in /plugins.")
+            empty = make_selectable(QLabel("No plugins found in /plugins."))
             empty.setFont(hud_font(8))
             empty.setStyleSheet(f"color: {C.TEXT_DIM}; background: transparent;")
             lay.addWidget(empty)
@@ -594,7 +594,7 @@ class PluginManagerOverlay(QWidget):
         row = QHBoxLayout(); row.setSpacing(6)
 
         label_text = p["name"] if p["valid"] else f"{p['name']}  (⚠ {p['file']})"
-        lbl = QLabel(label_text)
+        lbl = make_selectable(QLabel(label_text))
         lbl.setFont(hud_font(8))
         lbl.setStyleSheet(f"color: {C.TEXT if p['valid'] else C.TEXT_DIM}; background: transparent;")
         lbl.setToolTip(p["description"] if p["valid"] else p["error"])
@@ -713,14 +713,14 @@ class ConfirmBanner(_HudOverlay):
         hdr.setStyleSheet(f"color: {C.ACC}; background: transparent;")
         lay.addWidget(hdr)
 
-        ttl = QLabel(title)
+        ttl = make_selectable(QLabel(title))
         ttl.setWordWrap(True)
         ttl.setFont(hud_font(10, QFont.Weight.Bold))
         ttl.setStyleSheet(f"color: {C.TEXT}; background: transparent;")
         lay.addWidget(ttl)
 
         if detail:
-            dtl = QLabel(detail)
+            dtl = make_selectable(QLabel(detail))
             dtl.setWordWrap(True)
             dtl.setFont(hud_font(8))
             dtl.setStyleSheet(f"color: {C.TEXT_MED}; background: transparent;")
@@ -892,7 +892,7 @@ class AudioDeviceOverlay(_HudOverlay):
             meter.hide()
             lay.addWidget(meter)
 
-            result = QLabel("")
+            result = make_selectable(QLabel(""))
             result.setWordWrap(True)
             result.setFont(hud_font(7))
             result.setStyleSheet(f"color: {C.TEXT_DIM}; background: transparent;")
@@ -970,7 +970,7 @@ class AudioDeviceOverlay(_HudOverlay):
             self._out_box.currentIndexChanged.connect(
                 lambda _i: self._volume_follows_device())
 
-        note = QLabel("Applying reconnects the session. Your conversation is kept.")
+        note = make_selectable(QLabel("Applying reconnects the session. Your conversation is kept."))
         note.setWordWrap(True)
         note.setFont(hud_font(7))
         note.setStyleSheet(f"color: {C.TEXT_DIM}; background: transparent;")
@@ -1225,9 +1225,9 @@ class MemoryOverlay(_HudOverlay):
 
         rows = all_entries_for_ui()
 
-        cap = QLabel(f"{len(rows)} stored facts — newest first. "
+        cap = make_selectable(QLabel(f"{len(rows)} stored facts — newest first. "
                      f"Nothing here is sent anywhere; it lives in "
-                     f"memory/long_term.json on this machine.")
+                     f"memory/long_term.json on this machine."))
         cap.setWordWrap(True)
         cap.setFont(hud_font(7))
         cap.setStyleSheet(f"color: {C.TEXT_DIM}; background: transparent;")
@@ -1253,14 +1253,14 @@ class MemoryOverlay(_HudOverlay):
 
             for r in rows:
                 line = QHBoxLayout(); line.setSpacing(6)
-                txt = QLabel(f"<b>{r['key'].replace('_', ' ')}</b> "
-                             f"<span style='color:{C.TEXT_MED}'>— {r['value']}</span>")
+                txt = make_selectable(QLabel(f"<b>{r['key'].replace('_', ' ')}</b> "
+                             f"<span style='color:{C.TEXT_MED}'>— {r['value']}</span>"))
                 txt.setWordWrap(True)
                 txt.setFont(hud_font(8))
                 txt.setStyleSheet(f"color: {C.TEXT}; background: transparent;")
                 line.addWidget(txt, 1)
 
-                meta = QLabel(f"{r['category'][:4]} · {r['updated'] or '—'}")
+                meta = make_selectable(QLabel(f"{r['category'][:4]} · {r['updated'] or '—'}"))
                 meta.setFont(hud_font(7))
                 meta.setStyleSheet(f"color: {C.TEXT_DIM}; background: transparent;")
                 line.addWidget(meta)
@@ -1381,7 +1381,7 @@ class ClipboardPanel(QWidget):
         hdr.addWidget(x_btn)
         lay.addLayout(hdr)
 
-        self._preview = QLabel()
+        self._preview = make_selectable(QLabel())
         self._preview.setFont(hud_font(8))
         self._preview.setStyleSheet(f"""
             color: {C.TEXT}; background: {C.PANEL2};
@@ -1525,7 +1525,7 @@ class PluginSettingsOverlay(QWidget):
     # ── helpers ───────────────────────────────────────────────────────────────
     def _lbl(self, txt, fs=9, bold=False, color=C.PRI,
              align=Qt.AlignmentFlag.AlignLeft):
-        w = QLabel(txt); w.setAlignment(align); w.setWordWrap(True)
+        w = make_selectable(QLabel(txt)); w.setAlignment(align); w.setWordWrap(True)
         w.setFont(hud_font(fs,
                         QFont.Weight.Bold if bold else QFont.Weight.Normal))
         w.setStyleSheet(f"color: {color}; background: transparent;")
@@ -1635,14 +1635,27 @@ class PluginSettingsOverlay(QWidget):
                 out[key] = w.text().strip()
         return out
 
-    def _save_ns(self, ns: str, *, run_hook: bool = True):
+    def _save_ns(self, ns: str, *, run_hook: bool = True) -> bool:
         from memory.config_manager import save_plugin_config
         values = self._gather(ns)
-        save_plugin_config(ns, values)
-        if not run_hook:
-            return
         sec = next((s for s in self._sections
                     if (s.get("namespace") or s.get("plugin")) == ns), None)
+        if run_hook:
+            before = sec.get("before_change") if isinstance(sec, dict) else None
+            if callable(before):
+                try:
+                    ok, msg = before(values, "save")
+                except Exception as exc:
+                    ok, msg = False, str(exc)
+                if not ok:
+                    lbl = self._status_labels.get(ns)
+                    if lbl:
+                        lbl.setText(msg or "Change blocked.")
+                        lbl.setStyleSheet(f"color: #ff6b6b; background: transparent;")
+                    return False
+        save_plugin_config(ns, values)
+        if not run_hook:
+            return True
         on_save = sec.get("on_save") if isinstance(sec, dict) else None
         if callable(on_save):
             try:
@@ -1654,14 +1667,15 @@ class PluginSettingsOverlay(QWidget):
                     w = self._widgets.get((ns, key))
                     if w is not None and self._types.get((ns, key)) == "toggle":
                         w.setChecked(bool(val))
+        return True
 
     def _save_all(self):
         for sec in self._sections:
             ns = sec.get("namespace") or sec.get("plugin")
             if ns:
-                self._save_ns(ns)
+                saved = self._save_ns(ns)
                 lbl = self._status_labels.get(ns)
-                if lbl:
+                if lbl and saved:
                     lbl.setText("Saved ✓")
                     lbl.setStyleSheet(f"color: {C.PRI}; background: transparent;")
 
@@ -1673,8 +1687,20 @@ class PluginSettingsOverlay(QWidget):
         run_fn = (sec.get("action") or {}).get("run")
         if not callable(run_fn):
             return
-        self._save_ns(ns, run_hook=False)  # persist what the user typed before testing
         values = self._gather(ns)
+        before = sec.get("before_change") if isinstance(sec, dict) else None
+        if callable(before):
+            try:
+                ok, msg = before(values, "action")
+            except Exception as exc:
+                ok, msg = False, str(exc)
+            if not ok:
+                lbl = self._status_labels.get(ns)
+                if lbl:
+                    lbl.setText(msg or "Action blocked.")
+                    lbl.setStyleSheet(f"color: #ff6b6b; background: transparent;")
+                return
+        self._save_ns(ns, run_hook=False)  # persist what the user typed before testing
         lbl = self._status_labels.get(ns)
         if lbl:
             lbl.setText("Testing…")
@@ -1732,7 +1758,7 @@ class RemoteKeyOverlay(QWidget):
 
         def _lbl(txt, fs=9, bold=False, color=C.PRI,
                  align=Qt.AlignmentFlag.AlignCenter):
-            w = QLabel(txt)
+            w = make_selectable(QLabel(txt))
             w.setAlignment(align)
             w.setFont(hud_font(fs,
                             QFont.Weight.Bold if bold else QFont.Weight.Normal))
@@ -1811,7 +1837,7 @@ class RemoteKeyOverlay(QWidget):
             Qt.TextInteractionFlag.TextSelectableByMouse)
         lay.addWidget(self._url_lbl)
 
-        self._key_lbl = QLabel(key)
+        self._key_lbl = make_selectable(QLabel(key))
         self._key_lbl.setFont(hud_font(28, QFont.Weight.Bold))
         self._key_lbl.setStyleSheet(f"""
             color: {C.ACC};
@@ -1824,7 +1850,7 @@ class RemoteKeyOverlay(QWidget):
         self._key_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         lay.addWidget(self._key_lbl)
 
-        self._timer_lbl = QLabel()
+        self._timer_lbl = make_selectable(QLabel())
         self._timer_lbl.setFont(hud_font(8))
         self._timer_lbl.setStyleSheet(f"color: {C.TEXT_MED}; background: transparent;")
         self._timer_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)

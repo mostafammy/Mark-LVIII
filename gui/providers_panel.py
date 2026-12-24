@@ -41,7 +41,7 @@ from gui.overlays import (
     _ScrollSafeCombo,
 )
 
-from gui.style import hud_font
+from gui.style import hud_font, make_selectable
 
 
 class ProvidersOverlay(_HudOverlay):
@@ -160,8 +160,8 @@ class ProvidersOverlay(_HudOverlay):
         title.setStyleSheet(f"color: {C.PRI}; background: transparent;")
         outer.addWidget(title)
 
-        sub = QLabel("Choose what powers the conversation. "
-                     "Gemini is the default and needs nothing set up here.")
+        sub = make_selectable(QLabel("Choose what powers the conversation. "
+                     "Gemini is the default and needs nothing set up here."))
         sub.setWordWrap(True)
         sub.setFont(hud_font(8))
         sub.setStyleSheet(f"color: {C.TEXT_DIM}; background: transparent;")
@@ -213,7 +213,7 @@ class ProvidersOverlay(_HudOverlay):
 
         # Built BEFORE the body, because `_rebuild_body` writes into it — and
         # added to the layout after, so it still sits under the scroll area.
-        self._footer = QLabel("")
+        self._footer = make_selectable(QLabel(""))
         self._footer.setWordWrap(True)
         self._footer.setFont(hud_font(7))
         self._footer.setStyleSheet(f"color: {C.TEXT_DIM}; background: transparent;")
@@ -410,7 +410,7 @@ class ProvidersOverlay(_HudOverlay):
 
     def _label(self, text: str, size: int = 8, colour: str = None,
                bold: bool = False) -> QLabel:
-        lb = QLabel(text)
+        lb = make_selectable(QLabel(text))
         lb.setWordWrap(True)
         lb.setFont(hud_font(size,
                          QFont.Weight.Bold if bold else QFont.Weight.Normal))

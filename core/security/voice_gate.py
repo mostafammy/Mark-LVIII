@@ -117,6 +117,7 @@ class VoiceGate:
         self._onset_blocks: list[np.ndarray] = []
         self._onset_samples = 0
         self._buffer: list[np.ndarray] = []
+        self._verify_blocks: list[np.ndarray] = []
         self._speech_samples = 0
         self._silence_samples = 0
         self._open_silence_samples = 0
@@ -135,6 +136,7 @@ class VoiceGate:
         self._onset_blocks.clear()
         self._onset_samples = 0
         self._buffer.clear()
+        self._verify_blocks.clear()
         self._speech_samples = 0
         self._silence_samples = 0
         self._open_silence_samples = 0
@@ -170,6 +172,7 @@ class VoiceGate:
         if accepted:
             blocks = list(self._buffer)
             self._buffer.clear()
+            self._verify_blocks.clear()
             self._speech_samples = 0
             self._silence_samples = 0
             self._open_silence_samples = 0
@@ -177,6 +180,7 @@ class VoiceGate:
             return [Forward(blocks=blocks)] if blocks else []
 
         self._buffer.clear()
+        self._verify_blocks.clear()
         self._speech_samples = 0
         self._silence_samples = 0
         self._reject_silence_samples = 0
@@ -203,7 +207,7 @@ class VoiceGate:
             self._preroll_sample_count -= int(dropped.shape[0])
 
     def _enter_pending(self) -> Verify:
-        pcm = np.concatenate(self._buffer)
+        pcm = np.concatenate(self._verify_blocks if self._verify_blocks else self._buffer)
         self._state = GateState.PENDING
         return Verify(pcm=pcm)
 
@@ -223,6 +227,7 @@ class VoiceGate:
             return []
 
         self._buffer = list(self._preroll) + self._onset_blocks
+        self._verify_blocks = list(self._onset_blocks)
         self._preroll.clear()
         self._preroll_sample_count = 0
         self._speech_samples = self._onset_samples
@@ -238,6 +243,7 @@ class VoiceGate:
     def _push_verifying(self, block: np.ndarray, n_samples: int) -> list[GateEvent]:
         self._buffer.append(block)
         if self._vad.is_speech(block):
+            self._verify_blocks.append(block)
             self._speech_samples += n_samples
             self._silence_samples = 0
             if self._speech_samples >= self._verify_samples:

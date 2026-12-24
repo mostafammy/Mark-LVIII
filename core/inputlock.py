@@ -55,6 +55,7 @@ _holds: dict[str, dict] = {}            # owner -> {"title", "line", "values", "
 _order = [0]                            # holds taken so far: the newest is shown
 _screen: dict[str, Callable] = {}       # the window's callbacks (bind_screen)
 _on_release: list[Callable[[], None]] = []
+_on_wake: list[Callable[[], None]] = []
 _ui = None
 _ui_ready = threading.Event()
 _can_speak: Callable[[], bool] = lambda: False
@@ -139,7 +140,7 @@ def show(owner: str, title: Optional[str] = None, line: Optional[str] = None,
 
 def frame(owner: str, jpeg: bytes) -> None:
     """A picture for the lock screen (the newest holder's only)."""
-    if not jpeg or owner != holder():
+    if jpeg is None or owner != holder():
         return
     cb = _screen.get("frame")
     if cb is not None:
@@ -147,6 +148,23 @@ def frame(owner: str, jpeg: bytes) -> None:
             cb(bytes(jpeg))
         except Exception:
             pass
+
+
+def on_wake(fn: Callable[[], None]) -> None:
+    """Called when the user interacts with the lock screen to wake scanning."""
+    with _lock:
+        _on_wake.append(fn)
+
+
+def request_wake() -> None:
+    """Notify registered wake listeners (e.g. Face Lock) to resume scanning."""
+    with _lock:
+        fns = list(_on_wake)
+    for fn in fns:
+        try:
+            fn()
+        except Exception as e:
+            print(f"[Lock] on wake: {type(e).__name__}: {e}")
 
 
 def on_release(fn: Callable[[], None]) -> None:
@@ -289,6 +307,27 @@ def wait_seconds() -> int:
         return max(0, int(round(_tries["until"] - time.monotonic())))
 
 
+def verify_pin(typed: str) -> tuple[bool, int]:
+    """Verify the owner's PIN with shared backoff WITHOUT releasing any holds."""
+    wait = wait_seconds()
+    if wait:
+        return False, wait
+    saved = _saved_pin()
+    ok = bool(saved) and bool(str(typed or "").strip()) and _pin_matches(typed, saved)
+    with _lock:
+        if not ok:
+            _tries["wrong"] += 1
+            over = _tries["wrong"] - _FREE_TRIES
+            if over >= 0:
+                _tries["until"] = time.monotonic() + min(_PAUSE_MOST, _PAUSE_FIRST * (2 ** over))
+        else:
+            _tries.update(wrong=0, until=0.0)
+    if not ok:
+        print("[Lock] a PIN that does not match", flush=True)
+        return False, wait_seconds()
+    return True, 0
+
+
 def unlock_with_licence(typed: str) -> tuple[bool, int]:
     """(unlocked, seconds to wait). The right PIN releases every hold. (The
     name is the one the lock screen and plugins use.)"""
@@ -346,6 +385,7 @@ def _reset_for_tests() -> None:
         _holds.clear()
         _screen.clear()
         _on_release.clear()
+        _on_wake.clear()
         _tries.update(wrong=0, until=0.0)
     _ui = None
     _can_speak = lambda: False

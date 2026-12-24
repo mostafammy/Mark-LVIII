@@ -27,8 +27,8 @@ OWNER_VEC = np.array([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32)
 STRANGER_VEC = np.array([0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32)
 ORTHO_2_VEC = np.array([0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32)
 ORTHO_3_VEC = np.array([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32)
-COS_058_VEC = np.array(
-    [0.58, math.sqrt(1.0 - 0.58 * 0.58), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+COS_050_VEC = np.array(
+    [0.50, math.sqrt(1.0 - 0.50 * 0.50), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
     dtype=np.float32,
 )
 
@@ -78,7 +78,7 @@ class FakeEmbedder:
         if abs(peak - 1500.0) < 80.0:
             return ORTHO_3_VEC.copy()
         if abs(peak - 1900.0) < 80.0:
-            return COS_058_VEC.copy()
+            return COS_050_VEC.copy()
         return OWNER_VEC.copy()
 
 
@@ -497,6 +497,156 @@ class VoiceLockServiceTests(unittest.TestCase):
         session.cancel()
         svc.stop()
 
+    def test_enrollment_uses_fallback_mic_when_feed_absent(self) -> None:
+        from core.security.voice_lock_service import VoiceLockService
+
+        self.cfg_state["voice_lock_enabled"] = False
+        embedder = FakeEmbedder(ready=True)
+        closed = []
+
+        class FakeStream:
+            def __init__(self, on_block) -> None:
+                self._stop = False
+                self._thread = __import__("threading").Thread(
+                    target=self._run, args=(on_block,), daemon=True
+                )
+                self._thread.start()
+
+            def _run(self, on_block) -> None:
+                for b in tone_blocks(2.2, 300.0):
+                    if self._stop:
+                        break
+                    on_block(b.reshape(-1, 1))
+
+            def stop(self) -> None:
+                self._stop = True
+
+            def close(self) -> None:
+                self._stop = True
+                closed.append(True)
+
+        opened = []
+
+        def mic_factory(_sr: int, on_block):
+            opened.append(True)
+            return FakeStream(on_block)
+
+        svc = VoiceLockService(
+            embedder_factory=lambda: embedder,
+            store_factory=lambda dim: ProfileStore(
+                self.profile_path, "voice", "wespeaker_en_voxceleb_resnet34", dim
+            ),
+            log=self.logs.append,
+            clock=self.clock,
+            sample_rate=SAMPLE_RATE,
+            mic_stream_factory=mic_factory,
+        )
+        session = svc.begin_enrollment()
+        ok, msg = session.capture_step(timeout_s=2.0)
+        self.assertTrue(ok, msg)
+        self.assertEqual(len(opened), 1)
+        session.cancel()
+        self.assertEqual(len(closed), 1)
+        svc.stop()
+
+    def test_enrollment_skips_fallback_mic_when_feed_active(self) -> None:
+        from core.security.voice_lock_service import VoiceLockService
+
+        self.cfg_state["voice_lock_enabled"] = False
+        embedder = FakeEmbedder(ready=True)
+        opened = []
+
+        def mic_factory(_sr: int, _on_block):
+            opened.append(True)
+            return MagicMock()
+
+        svc = VoiceLockService(
+            embedder_factory=lambda: embedder,
+            store_factory=lambda dim: ProfileStore(
+                self.profile_path, "voice", "wespeaker_en_voxceleb_resnet34", dim
+            ),
+            log=self.logs.append,
+            clock=self.clock,
+            sample_rate=SAMPLE_RATE,
+            mic_stream_factory=mic_factory,
+        )
+        session = svc.begin_enrollment()
+        for b in tone_blocks(2.2, 300.0):
+            svc.feed(b, lambda _bytes: None)
+        ok, msg = session.capture_step(timeout_s=1.0)
+        self.assertTrue(ok, msg)
+        self.assertEqual(opened, [])
+        session.cancel()
+        svc.stop()
+
+    def test_enrollment_reports_mic_error_and_silence_distinctly(self) -> None:
+        from core.security.voice_lock_service import VoiceLockService
+
+        self.cfg_state["voice_lock_enabled"] = False
+        embedder = FakeEmbedder(ready=True)
+
+        # 1. No blocks delivered and no fallback factory -> clear no-audio error
+        svc = self._make_service(enrolled=False, ready=True, enabled=False)
+        session = svc.begin_enrollment()
+        ok, msg = session.capture_step(timeout_s=0.05)
+        self.assertFalse(ok)
+        self.assertIn("No microphone audio", msg)
+        session.cancel()
+        svc.stop()
+
+        # 2. All-zero blocks delivered -> clear silent-mic permission/mute error
+        svc = self._make_service(enrolled=False, ready=True, enabled=False)
+        session = svc.begin_enrollment()
+        for b in silence_blocks(0.5):
+            svc.feed(b, lambda _bytes: None)
+        ok, msg = session.capture_step(timeout_s=0.1)
+        self.assertFalse(ok)
+        self.assertIn("silence", msg.lower())
+        session.cancel()
+        svc.stop()
+
+        # 3. Fallback mic raises -> reports Microphone unavailable
+        def failing_mic(_sr: int, _on_block):
+            raise RuntimeError("permission denied")
+
+        svc = VoiceLockService(
+            embedder_factory=lambda: embedder,
+            store_factory=lambda dim: ProfileStore(
+                self.profile_path, "voice", "wespeaker_en_voxceleb_resnet34", dim
+            ),
+            log=self.logs.append,
+            clock=self.clock,
+            sample_rate=SAMPLE_RATE,
+            mic_stream_factory=failing_mic,
+        )
+        session = svc.begin_enrollment()
+        ok, msg = session.capture_step(timeout_s=1.0)
+        self.assertFalse(ok)
+        self.assertIn("Microphone unavailable", msg)
+        self.assertIn("permission denied", msg)
+        session.cancel()
+        svc.stop()
+
+    def test_enrollment_captures_normal_speech_with_ambient_noise_and_pauses(self) -> None:
+        svc = self._make_service(enrolled=False, ready=True, enabled=False)
+        session = svc.begin_enrollment()
+        rng = np.random.default_rng(42)
+        # 1.5s ambient room noise (~500 RMS) followed by 2.0s of moderate speech
+        # (~1500 RMS) with 150ms inter-word pauses.
+        for _ in range(int(1.5 * SAMPLE_RATE / BLOCK_SIZE)):
+            noise = rng.normal(0.0, 500.0, size=BLOCK_SIZE).astype(np.int16)
+            svc.feed(noise, lambda _bytes: None)
+        for _ in range(3):
+            for b in tone_blocks(0.6, 300.0, amplitude=2100):
+                svc.feed(b, lambda _bytes: None)
+            for _ in range(int(0.15 * SAMPLE_RATE / BLOCK_SIZE)):
+                pause = rng.normal(0.0, 450.0, size=BLOCK_SIZE).astype(np.int16)
+                svc.feed(pause, lambda _bytes: None)
+        ok, msg = session.capture_step(timeout_s=1.0)
+        self.assertTrue(ok, msg)
+        session.cancel()
+        svc.stop()
+
     def test_feed_after_stop_is_ignored(self) -> None:
         svc = self._make_service()
         svc.stop()
@@ -505,6 +655,191 @@ class VoiceLockServiceTests(unittest.TestCase):
             svc.feed(b, emitted.append)
         self.assertTrue(svc._queue.empty())
         self.assertEqual(emitted, [])
+
+    def test_trim_silence_for_embed_strips_leading_and_trailing_noise(self) -> None:
+        from core.security.voice_lock_service import _trim_silence_for_embed
+
+        lead = np.zeros(int(0.4 * SAMPLE_RATE), dtype=np.int16)
+        mid = np.concatenate(tone_blocks(0.6, 300.0, amplitude=4000))
+        tail = np.zeros(int(0.4 * SAMPLE_RATE), dtype=np.int16)
+        combined = np.concatenate([lead, mid, tail])
+        trimmed = _trim_silence_for_embed(combined, SAMPLE_RATE)
+        self.assertLess(trimmed.size, combined.size)
+        self.assertGreaterEqual(trimmed.size, mid.size)
+
+    def test_forward_coalesces_buffered_blocks(self) -> None:
+        svc = self._make_service()
+        emitted: list[bytes] = []
+        # 0.7s triggers verification at 0.65s (21 blocks -> coalesced into 2 chunks: 16384 + remainder)
+        # followed by only 2 live blocks while OPEN.
+        for b in tone_blocks(0.7, 300.0):
+            svc.feed(b, emitted.append)
+        svc._drain()
+        total_bytes = sum(len(c) for c in emitted)
+        self.assertGreaterEqual(total_bytes, int(0.65 * SAMPLE_RATE) * 2)
+        self.assertEqual(len(emitted[0]), 16384)
+        self.assertLessEqual(len(emitted), 5)
+        svc.stop()
+
+    def test_reject_log_includes_score_and_threshold(self) -> None:
+        svc = self._make_service()
+        emitted: list[bytes] = []
+        for b in tone_blocks(1.0, 700.0):
+            svc.feed(b, emitted.append)
+        svc._drain()
+        self.assertEqual(emitted, [])
+        self.assertTrue(
+            any("score " in m and "<" in m for m in self.logs),
+            f"Expected score/threshold in reject log, got: {self.logs}",
+        )
+        svc.stop()
+
+    def test_warmup_loads_extractor_only_when_enabled(self) -> None:
+        import time
+
+        svc_off = self._make_service(enabled=False)
+        loaded_off = []
+        svc_off._get_embedder()._load_extractor = lambda: loaded_off.append(True)  # type: ignore[attr-defined]
+        svc_off.warmup()
+        time.sleep(0.05)
+        self.assertEqual(loaded_off, [])
+        svc_off.stop()
+
+        svc_on = self._make_service(enabled=True)
+        loaded_on = []
+        done = __import__("threading").Event()
+
+        def _fake_load() -> None:
+            loaded_on.append(True)
+            done.set()
+
+        svc_on._get_embedder()._load_extractor = _fake_load  # type: ignore[attr-defined]
+        svc_on.warmup()
+        self.assertTrue(done.wait(timeout=1.0))
+        self.assertEqual(loaded_on, [True])
+        svc_on.stop()
+
+
+class MultiPersonVoiceLockTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.clock = FakeClock(1_700_000_000.0)
+        self.person_store = __import__(
+            "core.security.person_store", fromlist=["PersonStore"]
+        ).PersonStore(
+            self.root / "security_profiles.json",
+            face_model_id="sface_test",
+            face_dim=4,
+            voice_model_id="wespeaker_en_voxceleb_resnet34",
+            voice_dim=EMBED_DIM,
+            clock=self.clock,
+        )
+        from core.security.identity import IdentityContext
+        self.identity_ctx = IdentityContext()
+        self.cfg_state: dict = {"voice_lock_enabled": False, "voice_lock_sensitivity": "balanced"}
+        self.speaker_events: list = []
+        self._patches = [
+            patch.object(config_manager, "load_api_keys", side_effect=lambda: dict(self.cfg_state)),
+            patch.object(config_manager, "save_voice_lock_enabled", side_effect=lambda v: self.cfg_state.__setitem__("voice_lock_enabled", bool(v))),
+            patch.object(config_manager, "save_voice_lock_sensitivity", side_effect=lambda v: self.cfg_state.__setitem__("voice_lock_sensitivity", v)),
+        ]
+        for p in self._patches:
+            p.start()
+
+    def tearDown(self) -> None:
+        for p in reversed(self._patches):
+            p.stop()
+        self._tmp.cleanup()
+
+    def _make(self, *, enabled: bool = False):
+        from core.security.voice_lock_service import VoiceLockService
+        self.cfg_state["voice_lock_enabled"] = enabled
+        return VoiceLockService(
+            embedder_factory=lambda: FakeEmbedder(ready=True),
+            store_factory=lambda dim: ProfileStore(
+                self.root / "owner_voice.json", "voice", "wespeaker_en_voxceleb_resnet34", dim
+            ),
+            log=lambda _m: None,
+            clock=self.clock,
+            sample_rate=SAMPLE_RATE,
+            person_store=self.person_store,
+            identity_ctx=self.identity_ctx,
+            on_speaker_change=self.speaker_events.append,
+        )
+
+    def test_identify_clip_matches_guest_and_sets_speaker_context(self) -> None:
+        from core.security.person_store import Role
+        self.person_store.set_voice("owner", [OWNER_VEC])
+        alex = self.person_store.upsert_person("Alex", Role.GUEST)
+        self.person_store.set_voice(alex.person_id, [STRANGER_VEC], name="Alex", role=Role.GUEST)
+        svc = self._make(enabled=True)
+        clip = np.concatenate(tone_blocks(1.0, 700.0))
+        self.assertTrue(svc.verify_clip(clip))
+        self.assertEqual(self.identity_ctx.speaker().person_id, alex.person_id)
+        self.assertEqual(self.speaker_events[-1].name, "Alex")
+        svc.stop()
+
+    def test_reset_gate_clears_active_speaker(self) -> None:
+        from core.security.person_store import Role
+        self.person_store.set_voice("owner", [OWNER_VEC])
+        svc = self._make(enabled=True)
+        clip = np.concatenate(tone_blocks(1.0, 300.0))
+        self.assertTrue(svc.verify_clip(clip))
+        self.assertIsNotNone(self.identity_ctx.speaker())
+        svc.reset_gate()
+        svc._drain()
+        self.assertIsNone(self.identity_ctx.speaker())
+        svc.stop()
+
+    def test_enroll_guest_voice_requires_owner_voice_first(self) -> None:
+        from core.security.person_store import Role
+        svc = self._make(enabled=False)
+        with self.assertRaises(ValueError):
+            svc.begin_enrollment(person_id="alex", name="Alex", role=Role.GUEST)
+        svc.stop()
+
+    def test_enroll_guest_voice_does_not_auto_enable_voice_lock(self) -> None:
+        from core.security.person_store import Role
+        self.person_store.set_voice("owner", [OWNER_VEC])
+        svc = self._make(enabled=False)
+        session = svc.begin_enrollment(person_id="alex", name="Alex", role=Role.GUEST, notes="Coworker")
+        for _ in range(3):
+            for b in tone_blocks(2.2, 700.0):
+                svc.feed(b, lambda _b: None)
+            ok, msg = session.capture_step(timeout_s=1.0)
+            self.assertTrue(ok, msg)
+        ok, msg = session.finish()
+        self.assertTrue(ok, msg)
+        self.assertFalse(svc.active)
+        self.assertFalse(self.cfg_state["voice_lock_enabled"])
+        rec = self.person_store.get("alex")
+        self.assertIsNotNone(rec.voice)
+        self.assertEqual(rec.notes, "Coworker")
+        svc.stop()
+
+    def test_expired_guest_voice_is_rejected(self) -> None:
+        from core.security.person_store import Role
+        self.person_store.set_voice("owner", [OWNER_VEC])
+        alex = self.person_store.upsert_person("Alex", Role.GUEST, expires_at=self.clock.now() + 10.0)
+        self.person_store.set_voice(alex.person_id, [STRANGER_VEC], name="Alex", role=Role.GUEST)
+        svc = self._make(enabled=True)
+        clip = np.concatenate(tone_blocks(1.0, 700.0))
+        self.assertTrue(svc.verify_clip(clip))
+        self.clock.advance(11.0)
+        self.assertFalse(svc.verify_clip(clip))
+        svc.stop()
+
+    def test_face_only_guest_without_voice_is_still_rejected_by_voice_lock(self) -> None:
+        from core.security.identity import IdentityMatch
+        from core.security.person_store import Role
+        self.person_store.set_voice("owner", [OWNER_VEC])
+        alex = self.person_store.upsert_person("Alex", Role.GUEST)
+        self.identity_ctx.set_viewer(IdentityMatch(alex.person_id, "Alex", Role.GUEST, 0.9))
+        svc = self._make(enabled=True)
+        clip = np.concatenate(tone_blocks(1.0, 700.0))
+        self.assertFalse(svc.verify_clip(clip))
+        svc.stop()
 
 
 class ConfigVoiceLockTests(unittest.TestCase):
@@ -624,6 +959,43 @@ class SpeakerEngineTests(unittest.TestCase):
             argv,
             ["/path/to/uv", "pip", "install", "--python", sys.executable, "sherpa-onnx"],
         )
+
+
+class VoiceRejectedCallbackTests(unittest.TestCase):
+    def test_on_voice_rejected_fires_with_cooldown(self) -> None:
+        from core.security.voice_gate import Rejected
+        from core.security.voice_lock_service import VoiceLockService
+
+        clock = FakeClock(100.0)
+        calls: list[tuple[float, float]] = []
+        with tempfile.TemporaryDirectory() as tmp:
+            svc = VoiceLockService(
+                embedder_factory=lambda: FakeEmbedder(ready=True),
+                store_factory=lambda dim: ProfileStore(
+                    Path(tmp) / "owner_voice.json", "voice", "wespeaker_test", dim
+                ),
+                log=lambda _m: None,
+                clock=clock,
+                sample_rate=SAMPLE_RATE,
+                on_voice_rejected=lambda s, t: calls.append((s, t)),
+            )
+            try:
+                svc._last_reject_info = (0.21, 0.45)
+                svc._handle_gate_events([Rejected()], None)
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(calls[0], (0.21, 0.45))
+
+                # Within 8s cooldown -> suppressed.
+                clock.advance(3.0)
+                svc._handle_gate_events([Rejected()], None)
+                self.assertEqual(len(calls), 1)
+
+                # After 8s cooldown -> fires again.
+                clock.advance(6.0)
+                svc._handle_gate_events([Rejected()], None)
+                self.assertEqual(len(calls), 2)
+            finally:
+                svc.stop()
 
 
 if __name__ == "__main__":

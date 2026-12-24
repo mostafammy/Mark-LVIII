@@ -25,6 +25,7 @@ os.environ.setdefault("QT_LOGGING_RULES", "qt.multimedia.*=false")
 
 from PyQt6.QtWidgets import QApplication
 
+from gui import cursor_glow as _gui_cursor_glow
 from gui import hud as _gui_hud
 from gui import metrics as _gui_metrics
 from gui import overlays as _gui_overlays
@@ -36,7 +37,7 @@ from gui.window import MainWindow
 
 # Compatibility: every top-level name the old single-file ui.py had.
 for _mod in (_gui_theme, _gui_metrics, _gui_hud, _gui_widgets, _gui_overlays,
-             _gui_providers_panel, _gui_window):
+             _gui_providers_panel, _gui_cursor_glow, _gui_window):
     for _name, _value in vars(_mod).items():
         if not _name.startswith("__") and _name not in globals():
             globals()[_name] = _value
@@ -217,6 +218,49 @@ class JarvisUI:
         self._win.voice_lock = svc
         self._win._voice_lock_btn_sig.emit()
 
+    @property
+    def person_store(self):
+        return self._win.person_store
+
+    @person_store.setter
+    def person_store(self, store):
+        self._win.person_store = store
+
+    @property
+    def identity_ctx(self):
+        return self._win.identity_ctx
+
+    @identity_ctx.setter
+    def identity_ctx(self, ctx):
+        self._win.identity_ctx = ctx
+
+    def open_voice_enroll(
+        self,
+        person_id: str,
+        name: str,
+        role: str = "guest",
+        expires_at=None,
+        session_only: bool = False,
+        notes: str = "",
+    ) -> None:
+        """Thread-safe: open VoiceLockOverlay in enrollment-only mode for a non-owner."""
+        self._win._open_voice_enroll_sig.emit(
+            {
+                "person_id": str(person_id),
+                "name": str(name),
+                "role": str(role),
+                "expires_at": expires_at,
+                "session_only": bool(session_only),
+                "notes": str(notes or ""),
+            }
+        )
+
+    def prompt_owner_pin(self) -> bool:
+        """Show the owner UNLOCK PIN prompt on the Qt main thread."""
+        from gui.pin_dialog import prompt_owner_pin as _prompt
+
+        return _prompt(self._win)
+
     def set_audio_level(self, level: float) -> None:
         """Thread-safe: feed a 0.0–1.0 live audio level to the HUD waveform.
         Called from the audio threads; a plain float store is atomic under the
@@ -263,6 +307,13 @@ class JarvisUI:
 
     def set_state(self, state: str):
         self._win._state_sig.emit(state)
+
+    def set_screen_activity(self, active: bool, hold_seconds: float = 0.0) -> None:
+        """Thread-safe: signal when JARVIS is seeing or acting on the screen."""
+        try:
+            self._win._screen_activity_sig.emit(bool(active), float(hold_seconds))
+        except Exception:
+            pass
 
     def write_log(self, text: str):
         self._win._log_sig.emit(text)

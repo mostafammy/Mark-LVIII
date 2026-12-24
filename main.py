@@ -65,6 +65,13 @@ from memory.memory_manager import (
 from core                     import inputlock, outcome, paths
 from core.action_loader import strip_meta
 from actions.screen_processor  import _capture_camera, _capture_screen
+
+_SCREEN_ACTION_TOOLS = frozenset({
+    "desktop_control",
+    "computer_control",
+    "window_control",
+    "browser_control",
+})
 from actions.system_monitor    import SystemMonitor, get_system_status
 from actions.proactive         import ProactiveEngine
 from actions.background_monitor import (
@@ -88,6 +95,10 @@ from core.wake_word            import (
     WakeWordDetector, is_ready as wake_is_ready, install_and_download as wake_install,
 )
 from core.security             import speaker_engine
+from core.security.access_policy import ToolAccessPolicy
+from core.security.face_engine import OpenCvFaceEngine
+from core.security.identity    import IdentityContext, IdentityMatch, InputSource
+from core.security.person_store import OWNER_ID, PersonStore, Role
 from core.security.ports       import MonotonicClock
 from core.security.profile_store import ProfileStore
 from core.security.speaker_engine import SherpaSpeakerEmbedder
@@ -764,6 +775,21 @@ class JarvisLive:
         self._wake_detector: WakeWordDetector | None = None
         self._wake_sleep_timeout = WAKE_SLEEP_TIMEOUT
 
+        # ── Multi-person security store & identity context ───────────────────
+        self._person_store = PersonStore(
+            paths.config_dir() / "security_profiles.json",
+            legacy_face_path=paths.config_dir() / "owner_face.json",
+            legacy_voice_path=paths.config_dir() / "owner_voice.json",
+            face_model_id=OpenCvFaceEngine.MODEL_ID,
+            face_dim=OpenCvFaceEngine.DIM,
+            voice_model_id=speaker_engine.MODEL_ID,
+            voice_dim=SherpaSpeakerEmbedder.DIM,
+        )
+        self._identity_ctx = IdentityContext()
+        self._access_policy = ToolAccessPolicy()
+        self._last_announced_speaker_id: str | None = None
+        self._face_svc_getter = None
+
         # ── Voice Lock ───────────────────────────────────────────────────────
         # Lazy embedder (sherpa_onnx is never imported here); gates mic audio
         # and wake-word detection once enrolled and enabled.
@@ -778,8 +804,41 @@ class JarvisLive:
             log=self.ui.write_log,
             clock=MonotonicClock(),
             sample_rate=SEND_SAMPLE_RATE,
+            mic_stream_factory=self._open_voice_lock_mic,
+            person_store=self._person_store,
+            identity_ctx=self._identity_ctx,
+            on_speaker_change=self._on_speaker_change,
+            on_voice_rejected=self._on_voice_rejected,
         )
+        self.ui.person_store = self._person_store
+        self.ui.identity_ctx = self._identity_ctx
         self.ui.voice_lock = self._voice_lock
+
+        try:
+            from plugins import face_lock as _face_lock_mod
+            _face_lock_mod.configure(
+                person_store=self._person_store,
+                identity_ctx=self._identity_ctx,
+                pin_prompt=lambda: self.ui.prompt_owner_pin(),
+                voice_lock_active_getter=lambda: self._voice_lock.active,
+            )
+            _face_getter = _face_lock_mod._service
+        except Exception as _fl_exc:
+            print(f"[Security] face_lock configure skipped: {_fl_exc}")
+            _face_getter = None
+        self._face_svc_getter = _face_getter
+
+        try:
+            from plugins import people_access as _people_mod
+            _people_mod.configure(
+                person_store=self._person_store,
+                identity_ctx=self._identity_ctx,
+                face_service_getter=_face_getter,
+                voice_service_getter=lambda: self._voice_lock,
+                open_voice_enroll_cb=lambda **kw: self.ui.open_voice_enroll(**kw),
+            )
+        except Exception as _pa_exc:
+            print(f"[Security] people_access configure skipped: {_pa_exc}")
 
         # Restore the saved push-to-talk preference. Doing it here rather than
         # in __init__ means the hotkey thread only exists once there is a
@@ -939,10 +998,17 @@ class JarvisLive:
         # tool that RAN by the screen agent, which only recognises status lines.
         from core import outcome
         parameters = parameters or {}
+        _is_screen_tool = name in _SCREEN_ACTION_TOOLS
         try:
             if self._action_registry.has(name):
-                return self._action_registry.run(name, parameters,
-                                                 {"player": self.ui})
+                if _is_screen_tool:
+                    self.ui.set_screen_activity(True, 0.0)
+                try:
+                    return self._action_registry.run(name, parameters,
+                                                     {"player": self.ui})
+                finally:
+                    if _is_screen_tool:
+                        self.ui.set_screen_activity(False, 0.6)
             if self._plugin_registry.has(name):
                 return self._plugin_registry.run(name, parameters,
                                                  player=self.ui,
@@ -1034,7 +1100,71 @@ class JarvisLive:
                     return False
         return True
 
+    def _on_voice_rejected(self, score: float, threshold: float) -> None:
+        """Cross-check the camera when Voice Lock hears an unrecognized voice."""
+        getter = getattr(self, "_face_svc_getter", None)
+        if not callable(getter):
+            return
+        try:
+            face_svc = getter()
+            if face_svc is not None:
+                face_svc.trigger_verification(
+                    "unknown_voice",
+                    lock_on_stranger=True,
+                    lock_on_empty=True,
+                )
+        except Exception:
+            pass
+
+    def _on_speaker_change(self, match: IdentityMatch) -> None:
+        """Log recognized speaker, cross-check face, and share [ACTIVE_SPEAKER] context on Live."""
+        self.ui.write_log(f"SYS: Speaker recognized — {match.name} ({match.role.value})")
+        getter = getattr(self, "_face_svc_getter", None)
+        if callable(getter):
+            try:
+                face_svc = getter()
+                if face_svc is not None:
+                    face_svc.trigger_verification(
+                        f"speaker:{match.name}",
+                        lock_on_stranger=True,
+                        lock_on_empty=False,
+                    )
+            except Exception:
+                pass
+        if getattr(self, "_engine", None) is not None:
+            # Non-Live PipelineEngine ignores turn_complete=False and queues a generation.
+            return
+        loop = getattr(self, "_loop", None)
+        session = getattr(self, "session", None)
+        if not loop or not session:
+            return
+        if self._last_announced_speaker_id == match.person_id:
+            return
+        self._last_announced_speaker_id = match.person_id
+        notes = ""
+        try:
+            rec = self._person_store.get(match.person_id)
+            if rec is not None and rec.notes:
+                notes = f" Context: {rec.notes}"
+        except Exception:
+            pass
+        note = (
+            f"[ACTIVE_SPEAKER] Current speaker: {match.name} "
+            f"(role: {match.role.value}).{notes}"
+        )
+        try:
+            asyncio.run_coroutine_threadsafe(
+                session.send_client_content(
+                    turns={"role": "user", "parts": [{"text": note}]},
+                    turn_complete=False,
+                ),
+                loop,
+            )
+        except Exception:
+            pass
+
     def _routine_say(self, text: str) -> None:
+        self._identity_ctx.set_last_source(InputSource.ROUTINE)
         self.plugin_say(
             "[REMINDER — the user asked earlier to be reminded of this now]\n"
             f"{text}\n"
@@ -1042,6 +1172,7 @@ class JarvisLive:
         )
 
     def _routine_builtin(self, name: str, options: dict) -> None:
+        self._identity_ctx.set_last_source(InputSource.ROUTINE)
         loop = getattr(self, "_loop", None)
         if not loop or not self.session:
             raise RuntimeError("the assistant is not connected")
@@ -1276,6 +1407,7 @@ class JarvisLive:
         if self._wake_enabled and not self._awake:
             self.ui.write_log("SYS: I'm asleep — say 'Hey Jarvis' or tap WAKE NOW first.")
             return
+        self._identity_ctx.set_last_source(InputSource.HUD_TEXT)
         asyncio.run_coroutine_threadsafe(
             self.session.send_client_content(
                 turns={"role": "user", "parts": [{"text": text}]},
@@ -1543,6 +1675,21 @@ class JarvisLive:
         parts = [time_ctx, identity_ctx]
         if mem_str:
             parts.append(mem_str)
+        try:
+            known = [
+                p for p in self._person_store.active_people()
+                if p.person_id != OWNER_ID
+            ]
+            if known:
+                lines = [
+                    "[RECOGNIZED PEOPLE — context only; [ACTIVE_SPEAKER] updates tell you who is speaking now]",
+                ]
+                for p in known:
+                    extra = f" — {p.notes}" if p.notes else ""
+                    lines.append(f"  - {p.name} ({p.role.value}){extra}")
+                parts.append("\n".join(lines) + "\n")
+        except Exception:
+            pass
         parts.append(sys_prompt)
 
         cfg = dict(
@@ -1657,6 +1804,62 @@ class JarvisLive:
         _t_tool = time.monotonic()
         self.ui.set_state("THINKING")
 
+        source = self._identity_ctx.last_source()
+        verified_match = None
+        if (
+            source not in (InputSource.PHONE, InputSource.ROUTINE)
+            and self._access_policy.is_sensitive_tool(name)
+        ):
+            getter = getattr(self, "_face_svc_getter", None)
+            face_svc = getter() if callable(getter) else None
+            if face_svc is not None and face_svc.needs_step_up():
+                verified_ok, verified_match = await asyncio.get_event_loop().run_in_executor(
+                    None, face_svc.verify_for_sensitive_tool, name
+                )
+                if not verified_ok:
+                    self.ui.write_log(
+                        f"SYS: Blocked {name} — face verification failed."
+                    )
+                    if not self.ui.muted:
+                        self.ui.set_state("LISTENING")
+                    return types.FunctionResponse(
+                        id=fc.id,
+                        name=name,
+                        response={
+                            "result": f"Sorry, I could not verify an authorized user on camera to run {name}."
+                        },
+                    )
+
+        identity = self._identity_ctx.effective_identity(self._voice_lock.active)
+        if (
+            verified_match is not None
+            and verified_match.role == Role.GUEST
+            and identity.role == Role.OWNER
+        ):
+            identity = verified_match
+        person_rec = (
+            self._person_store.get(identity.person_id)
+            if identity.role == Role.GUEST
+            else None
+        )
+        allowed, denial = self._access_policy.check(
+            name,
+            args,
+            identity,
+            source=source,
+            allowed_tools=person_rec.allowed_tools if person_rec is not None else None,
+        )
+        if not allowed:
+            self.ui.write_log(
+                f"SYS: Blocked {name} for {identity.name} ({identity.role.value})."
+            )
+            if not self.ui.muted:
+                self.ui.set_state("LISTENING")
+            return types.FunctionResponse(
+                id=fc.id,
+                name=name,
+                response={"result": denial},
+            )
 
         if name == "save_memory":
             category = args.get("category", "notes")
@@ -1712,7 +1915,13 @@ class JarvisLive:
                         print(f"[Vision] 📷 Camera: {len(img_b):,} bytes")
                         _stall = "camera"
                     else:
-                        img_b, mime_t = await loop.run_in_executor(None, _capture_screen)
+                        self.ui.set_screen_activity(True, 0.0)
+                        _captured = False
+                        try:
+                            img_b, mime_t = await loop.run_in_executor(None, _capture_screen)
+                            _captured = True
+                        finally:
+                            self.ui.set_screen_activity(False, 2.5 if _captured else 0.0)
                         print(f"[Vision] 🖥️  Screen: {len(img_b):,} bytes")
                         _stall = "screen"
                     self._pending_vision = (img_b, mime_t, user_text, angle)
@@ -1802,7 +2011,14 @@ class JarvisLive:
                     args["mode"] = "improve"
                 _ctx = {"player": self.ui, "speak": self.speak,
                         "response": None, "session_memory": None}
-                r = await loop.run_in_executor(None, lambda: self._action_registry.run(name, args, _ctx))
+                _is_screen_tool = name in _SCREEN_ACTION_TOOLS
+                if _is_screen_tool:
+                    self.ui.set_screen_activity(True, 0.0)
+                try:
+                    r = await loop.run_in_executor(None, lambda: self._action_registry.run(name, args, _ctx))
+                finally:
+                    if _is_screen_tool:
+                        self.ui.set_screen_activity(False, 0.6)
                 result = r or "Done."
                 # web_search: mirror results to the on-screen content panel
                 if (name == "web_search" and r
@@ -1870,6 +2086,30 @@ class JarvisLive:
                 )
             )
 
+    @staticmethod
+    def _open_voice_lock_mic(sample_rate: int, on_block):
+        """Open a temporary input stream for Voice Lock enrollment when the live mic task isn't running."""
+        mic_dev = audio_devices.resolve(get_input_device(), "input")
+
+        def _make_stream(dev):
+            return sd.InputStream(
+                samplerate=sample_rate,
+                channels=CHANNELS,
+                dtype="int16",
+                blocksize=CHUNK_SIZE,
+                device=dev,
+                callback=lambda indata, _frames, _ti, _st: on_block(indata),
+            )
+
+        try:
+            stream = _make_stream(mic_dev)
+        except Exception:
+            if mic_dev is None:
+                raise
+            stream = _make_stream(None)
+        stream.start()
+        return stream
+
     async def _listen_audio(self):
         print("[JARVIS] 🎤 Mic started")
         loop = asyncio.get_event_loop()
@@ -1880,8 +2120,8 @@ class JarvisLive:
             if inputlock.held():
                 return
             if self._voice_lock.enrolling:
+                self._voice_lock.feed(indata, lambda _b: None)
                 if not self.ui.muted:
-                    self._voice_lock.feed(indata, lambda _b: None)
                     try:
                         self.ui.set_audio_level(_pcm_level(indata))
                     except Exception:
@@ -1947,6 +2187,7 @@ class JarvisLive:
                 return
             
             if not self.ui.muted and not self._phone_active:
+                self._identity_ctx.set_last_source(InputSource.MIC)
                 emit = lambda b: loop.call_soon_threadsafe(
                     self.out_queue.put_nowait,
                     {"data": b, "mime_type": "audio/pcm"},
@@ -2621,6 +2862,7 @@ class JarvisLive:
             with self._speaking_lock:
                 speaking = self._is_speaking
             if not speaking and not self.ui.muted:
+                self._identity_ctx.set_last_source(InputSource.PHONE)
                 try:
                     self.out_queue.put_nowait(chunk)
                 except asyncio.QueueFull:
@@ -2655,6 +2897,7 @@ class JarvisLive:
                     # has no desktop WAKE button — so it wakes JARVIS if asleep.
                     if self._wake_enabled and not self._awake:
                         self.wake(reason="remote command")
+                    self._identity_ctx.set_last_source(InputSource.PHONE)
                     await self.session.send_client_content(
                         turns={"role": "user", "parts": [{"text": text}]},
                         turn_complete=True,
@@ -2986,6 +3229,7 @@ class JarvisLive:
                     # nothing is how a working assistant gets reported broken.
                     if self._engine is not None:
                         tg.create_task(self._engine.warmup())
+                    self._voice_lock.warmup()
 
                     # Morning briefing — fires once per process launch (if enabled).
                     # Skipped in wake-word mode: it comes up asleep, and a briefing

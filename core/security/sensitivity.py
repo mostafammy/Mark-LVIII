@@ -31,7 +31,7 @@ FACE_THRESHOLDS: dict[Sensitivity, float] = {
 }
 
 VOICE_THRESHOLDS: dict[Sensitivity, float] = {
-    Sensitivity.STANDARD: 0.48,
-    Sensitivity.BALANCED: 0.55,
-    Sensitivity.STRICT: 0.62,
+    Sensitivity.STANDARD: 0.38,
+    Sensitivity.BALANCED: 0.45,
+    Sensitivity.STRICT: 0.54,
 }

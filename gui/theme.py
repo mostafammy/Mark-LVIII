@@ -37,7 +37,7 @@ from PyQt6.QtCore import (
 from PyQt6.QtGui import (
     QBrush, QColor, QConicalGradient, QDragEnterEvent, QDropEvent, QFont,
     QFontDatabase, QKeySequence, QLinearGradient, QPainter, QPainterPath,
-    QPen, QPixmap, QRadialGradient, QShortcut,
+    QPalette, QPen, QPixmap, QRadialGradient, QShortcut,
 )
 # Video playback for the HUD. Part of PyQt6, so it costs no new dependency —
 # but the multimedia plugins are a separate piece of the Qt install and can be
@@ -178,6 +178,24 @@ def current_palette() -> dict[str, str]:
     return {k: getattr(C, k) for k in _HUE_LINKED}
 
 
+def apply_selection_palette(app: QApplication | None = None) -> None:
+    """Apply high-contrast, theme-aware selection colours to the QApplication palette."""
+    app = app or QApplication.instance()
+    if app is None:
+        return
+    pal = app.palette()
+    bg = qcol(C.PRI_DIM)
+    fg = qcol(C.WHITE)
+    for grp in (
+        QPalette.ColorGroup.Active,
+        QPalette.ColorGroup.Inactive,
+        QPalette.ColorGroup.Disabled,
+    ):
+        pal.setColor(grp, QPalette.ColorRole.Highlight, bg)
+        pal.setColor(grp, QPalette.ColorRole.HighlightedText, fg)
+    app.setPalette(pal)
+
+
 def retheme_all_widgets(old: dict[str, str], new: dict[str, str]) -> None:
     """
     LIVE full theme change. Replaces the old palette colours with the new ones
@@ -205,6 +223,7 @@ def retheme_all_widgets(old: dict[str, str], new: dict[str, str]) -> None:
             w.update()
         except Exception:
             pass
+    apply_selection_palette(app)
 
 
 def qcol(h: str, a: int = 255) -> QColor:

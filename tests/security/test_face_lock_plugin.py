@@ -96,6 +96,7 @@ class FaceLockPluginTests(unittest.TestCase):
             ov._widgets[("face_lock", "clear_profile")].setChecked(True)
             with (
                 patch.object(face_lock, "_service", return_value=fake_svc),
+                patch.object(face_lock, "_needs_pin", return_value=False),
                 patch.object(face_lock, "save_plugin_config", side_effect=fake_save),
                 patch.object(config_manager, "save_plugin_config", side_effect=fake_save),
             ):
@@ -110,6 +111,44 @@ class FaceLockPluginTests(unittest.TestCase):
             self.assertIn(("face_lock", {"clear_profile": False}), saved_calls)
         finally:
             ov.deleteLater()
+
+    def test_face_lock_plugin_requires_pin_when_non_owner_present(self) -> None:
+        from PyQt6.QtWidgets import QApplication
+        from gui.overlays import PluginSettingsOverlay
+        from memory import config_manager
+
+        app = QApplication.instance() or QApplication([])
+        fake_store = MagicMock()
+        fake_store.has_non_owner.return_value = True
+        orig_store = face_lock._PERSON_STORE
+        orig_prompt = face_lock._PIN_PROMPT
+        try:
+            face_lock.configure(person_store=fake_store, pin_prompt=lambda: False)
+            rec = plugin_loader._validate(face_lock, "face_lock.py")
+            reg = plugin_loader.PluginRegistry({"face_lock": rec}, logger=lambda _m: None)
+            with (
+                patch.object(plugin_loader, "get_plugin_enabled", return_value=True),
+                patch.object(plugin_loader, "get_plugin_config", return_value={"auto_lock_enabled": True}),
+            ):
+                schemas = reg.settings_schemas()
+
+            saved_calls: list[tuple[str, dict]] = []
+            ov = PluginSettingsOverlay(schemas)
+            try:
+                ov._widgets[("face_lock", "auto_lock_enabled")].setChecked(False)
+                with (
+                    patch.object(face_lock.inputlock, "has_pin", return_value=True),
+                    patch.object(config_manager, "save_plugin_config", side_effect=lambda n, v: saved_calls.append((n, v))),
+                ):
+                    ov._save_all()
+                    app.processEvents()
+                self.assertEqual(saved_calls, [])
+                self.assertIn("PIN", ov._status_labels["face_lock"].text())
+            finally:
+                ov.deleteLater()
+        finally:
+            face_lock._PERSON_STORE = orig_store
+            face_lock._PIN_PROMPT = orig_prompt
 
 
 if __name__ == "__main__":

@@ -44,6 +44,36 @@ class MainVoiceLockWiringTests(unittest.TestCase):
         self.assertLess(idx_lock, idx_enroll)
         self.assertLess(idx_enroll, idx_wake)
         self.assertLess(idx_enroll, idx_ptt)
+        enroll_block = cb[idx_enroll:idx_wake]
+        self.assertLess(enroll_block.index("self._voice_lock.feed("), enroll_block.index("self.ui.muted"))
+
+    def test_voice_lock_service_receives_mic_stream_factory(self) -> None:
+        self.assertIn("mic_stream_factory=", SRC)
+
+    def test_open_voice_lock_mic_falls_back_to_default_device(self) -> None:
+        from unittest.mock import MagicMock, patch
+        import main
+
+        calls = []
+        fake_stream = MagicMock()
+
+        def fake_input_stream(**kwargs):
+            calls.append(kwargs.get("device"))
+            if kwargs.get("device") == 7:
+                raise RuntimeError("device busy")
+            return fake_stream
+
+        blocks = []
+        with (
+            patch.object(main, "get_input_device", return_value="Headset"),
+            patch.object(main.audio_devices, "resolve", return_value=7),
+            patch.object(main.sd, "InputStream", side_effect=fake_input_stream),
+        ):
+            st = main.JarvisLive._open_voice_lock_mic(16000, blocks.append)
+
+        self.assertIs(st, fake_stream)
+        self.assertEqual(calls, [7, None])
+        fake_stream.start.assert_called_once()
 
     def test_ptt_release_uses_on_done_callback_for_engine_flush(self) -> None:
         import asyncio
@@ -105,6 +135,34 @@ class MainVoiceLockWiringTests(unittest.TestCase):
     def test_phone_relay_respects_lock(self) -> None:
         body = SRC.split("async def _relay_phone_audio")[1].split("def _on_phone_connected")[0]
         self.assertIn("inputlock.held()", body)
+
+    def test_execute_tool_checks_policy_before_save_memory(self) -> None:
+        body = SRC.split("async def _execute_tool")[1].split("if name == \"recall_memory\":")[0]
+        idx_policy = body.index("self._access_policy.check(")
+        idx_save = body.index('if name == "save_memory":')
+        self.assertLess(idx_policy, idx_save)
+
+    def test_main_wires_person_store_and_identity_context(self) -> None:
+        self.assertIn("self._person_store = PersonStore(", SRC)
+        self.assertIn("self._identity_ctx = IdentityContext()", SRC)
+        self.assertIn("self._access_policy = ToolAccessPolicy()", SRC)
+        self.assertIn("person_store=self._person_store", SRC)
+        self.assertIn("identity_ctx=self._identity_ctx", SRC)
+        self.assertIn("on_speaker_change=self._on_speaker_change", SRC)
+        self.assertIn("[ACTIVE_SPEAKER]", SRC)
+        self.assertIn("[RECOGNIZED PEOPLE", SRC)
+
+    def test_main_sets_input_sources_for_phone_hud_and_routines(self) -> None:
+        self.assertIn("InputSource.MIC", SRC)
+        self.assertIn("InputSource.HUD_TEXT", SRC)
+        self.assertIn("InputSource.PHONE", SRC)
+        self.assertIn("InputSource.ROUTINE", SRC)
+
+    def test_main_wires_voice_face_cross_check_step_up_and_guest_tools(self) -> None:
+        self.assertIn("on_voice_rejected=self._on_voice_rejected", SRC)
+        self.assertIn("trigger_verification(", SRC)
+        self.assertIn("verify_for_sensitive_tool", SRC)
+        self.assertIn("allowed_tools=", SRC)
 
 
 if __name__ == "__main__":

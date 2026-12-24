@@ -42,9 +42,10 @@ from gui.theme import (
 
 from collections import deque
 
-from PyQt6.QtGui import QPolygonF, QTextBlockFormat, QTextCharFormat
+from PyQt6.QtGui import QPolygonF, QTextBlockFormat, QTextCharFormat, QTextCursor
 
-from gui.style import (blend, chamfer, hud_font, px_font, scroll_css, with_alpha)
+from gui.style import (blend, chamfer, copy_to_clipboard, hud_font, menu_css,
+                       px_font, scroll_css, with_alpha)
 
 
 class MetricBar(QWidget):
@@ -108,7 +109,133 @@ class MetricBar(QWidget):
 
         p.end()
 
-class LogWidget(QTextEdit):
+class SelectableTextEdit(QTextEdit):
+    """Read-only HUD text viewer with high-contrast selection and copy menu."""
+
+    send_to_input = pyqtSignal(str)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setReadOnly(True)
+        self.setFont(px_font(13))
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setStyleSheet(f"""
+            QTextEdit {{
+                background: transparent;
+                color: {C.TEXT};
+                border: none;
+                selection-background-color: {C.PRI_DIM};
+                selection-color: {C.WHITE};
+            }}
+        """ + scroll_css())
+
+    def selected_plain_text(self) -> str:
+        return self.textCursor().selectedText().replace("\u2029", "\n")
+
+    def copy_selected_or_all(self) -> str:
+        txt = (
+            self.selected_plain_text()
+            if self.textCursor().hasSelection()
+            else self.toPlainText().strip()
+        )
+        if txt:
+            copy_to_clipboard(txt)
+        return txt
+
+    def contextMenuEvent(self, event):
+        menu = QMenu(self)
+        menu.setStyleSheet(menu_css())
+        has_sel = self.textCursor().hasSelection()
+        has_text = bool(self.toPlainText().strip())
+
+        act_copy = menu.addAction("Copy")
+        act_copy.setEnabled(has_sel)
+        act_copy.triggered.connect(self.copy)
+
+        act_copy_all = menu.addAction("Copy All")
+        act_copy_all.setEnabled(has_text)
+        act_copy_all.triggered.connect(
+            lambda: copy_to_clipboard(self.toPlainText().strip())
+        )
+
+        act_sel_all = menu.addAction("Select All")
+        act_sel_all.setEnabled(has_text)
+        act_sel_all.triggered.connect(self.selectAll)
+
+        if has_sel:
+            menu.addSeparator()
+            act_send = menu.addAction("Paste into Command Input")
+            act_send.triggered.connect(
+                lambda: self.send_to_input.emit(self.selected_plain_text())
+            )
+
+        menu.exec(event.globalPos())
+
+
+class CommandInput(QLineEdit):
+    """Single-line HUD command input that flattens multi-line pastes."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setStyleSheet(f"""
+            QLineEdit {{
+                background: transparent; color: {C.WHITE};
+                border: none; padding: 0;
+                selection-background-color: {C.PRI_DIM};
+                selection-color: {C.WHITE};
+            }}
+        """)
+
+    @staticmethod
+    def normalize_paste_text(text: str) -> str:
+        if "\n" in text or "\r" in text:
+            return " ".join(line.strip() for line in text.splitlines() if line.strip())
+        return text
+
+    def paste(self) -> None:
+        app = QApplication.instance()
+        clip = app.clipboard().text() if app is not None and app.clipboard() is not None else ""
+        if not clip:
+            return
+        self.insert(self.normalize_paste_text(clip))
+
+    def keyPressEvent(self, event):
+        if event.matches(QKeySequence.StandardKey.Paste):
+            self.paste()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def contextMenuEvent(self, event):
+        menu = QMenu(self)
+        menu.setStyleSheet(menu_css())
+        has_sel = self.hasSelectedText()
+        app = QApplication.instance()
+        has_clip = bool(
+            app is not None and app.clipboard() is not None and app.clipboard().text()
+        )
+
+        act_cut = menu.addAction("Cut")
+        act_cut.setEnabled(has_sel and not self.isReadOnly())
+        act_cut.triggered.connect(self.cut)
+
+        act_copy = menu.addAction("Copy")
+        act_copy.setEnabled(has_sel)
+        act_copy.triggered.connect(self.copy)
+
+        act_paste = menu.addAction("Paste")
+        act_paste.setEnabled(not self.isReadOnly() and has_clip)
+        act_paste.triggered.connect(self.paste)
+
+        menu.addSeparator()
+        act_sel_all = menu.addAction("Select All")
+        act_sel_all.setEnabled(bool(self.text()))
+        act_sel_all.triggered.connect(self.selectAll)
+
+        menu.exec(event.globalPos())
+
+
+class LogWidget(SelectableTextEdit):
     """The activity log, laid out as a transcript.
 
     Every line still arrives as the plain "Speaker: text" string it always has
@@ -123,22 +250,11 @@ class LogWidget(QTextEdit):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setReadOnly(True)
         # Cap scrollback so an hours-long session can't grow the document
         # without bound. Each line is two blocks now (label, then words), so
         # the cap is twice the old one-block-per-line figure.
         self.document().setMaximumBlockCount(1200)
         self.document().setDocumentMargin(4)
-        self.setFont(px_font(13))
-        self.setFrameShape(QFrame.Shape.NoFrame)
-        self.setStyleSheet(f"""
-            QTextEdit {{
-                background: transparent;
-                color: {C.TEXT};
-                border: none;
-                selection-background-color: {C.PRI_GHO};
-            }}
-        """ + scroll_css())
         self._queue: list[str] = []
         self._typing  = False
         self._text    = ""
@@ -149,6 +265,11 @@ class LogWidget(QTextEdit):
         self._tmr = QTimer(self)
         self._tmr.timeout.connect(self._step)
         self._sig.connect(self._enqueue)
+
+    def _should_follow(self) -> bool:
+        bar = self.verticalScrollBar()
+        at_bottom = bar is None or (bar.maximum() - bar.value()) <= 16
+        return at_bottom and not self.textCursor().hasSelection()
 
     def append_log(self, text: str):
         self._sig.emit(text)
@@ -195,8 +316,9 @@ class LogWidget(QTextEdit):
         self._tag, self._text, self._pos = tag, words, 0
         label_col, text_col = self._colours(tag)
 
-        cur = self.textCursor()
-        cur.movePosition(cur.MoveOperation.End)
+        follow = self._should_follow()
+        cur = QTextCursor(self.document())
+        cur.movePosition(QTextCursor.MoveOperation.End)
         head = QTextBlockFormat()
         if self.document().isEmpty():
             cur.setBlockFormat(head)
@@ -217,17 +339,22 @@ class LogWidget(QTextEdit):
         self._fmt = QTextCharFormat()
         self._fmt.setFont(px_font(13))
         self._fmt.setForeground(QBrush(text_col))
-        self.setTextCursor(cur)
-        self.ensureCursorVisible()
+        if follow:
+            bar = self.verticalScrollBar()
+            if bar is not None:
+                bar.setValue(bar.maximum())
         self._tmr.start(6)
 
     def _step(self):
         if self._pos < len(self._text):
-            cur = self.textCursor()
-            cur.movePosition(cur.MoveOperation.End)
+            follow = self._should_follow()
+            cur = QTextCursor(self.document())
+            cur.movePosition(QTextCursor.MoveOperation.End)
             cur.insertText(self._text[self._pos], self._fmt)
-            self.setTextCursor(cur)
-            self.ensureCursorVisible()
+            if follow:
+                bar = self.verticalScrollBar()
+                if bar is not None:
+                    bar.setValue(bar.maximum())
             self._pos += 1
         else:
             self._tmr.stop()
@@ -359,11 +486,7 @@ class FileDropZone(QWidget):
         # Qt has no single dialog that picks "a file or a folder", so the click
         # asks which — a folder is what the coding model works on.
         menu = QMenu(self)
-        menu.setStyleSheet(
-            f"QMenu {{ background: {C.DARK}; color: {C.TEXT}; "
-            f"border: 1px solid {C.BORDER_B}; }}"
-            f"QMenu::item {{ padding: 6px 18px; }}"
-            f"QMenu::item:selected {{ background: {C.PRI_GHO}; }}")
+        menu.setStyleSheet(menu_css())
         pick_file = menu.addAction("📄  Choose a file…")
         pick_dir = menu.addAction("📁  Choose a folder…  (for coding)")
         chosen = menu.exec(QCursor.pos())
@@ -610,6 +733,15 @@ class HoloPanel(QWidget):
         if self._mask is not None:
             self._mask.setGeometry(self.rect())
 
+    def _header_left(self) -> float:
+        from gui.look import LOOK
+        x = 12.0
+        if self._side == "right" and LOOK.hud:
+            for w in self._header_widgets:
+                if not w.isHidden():
+                    x += w.width() + 6
+        return x
+
     def _header_right(self) -> float:
         x = self.width() - 14
         for w in self._header_widgets:
@@ -618,6 +750,15 @@ class HoloPanel(QWidget):
         return x
 
     def _place_header(self) -> None:
+        from gui.look import LOOK
+        if self._side == "right" and LOOK.hud:
+            x = 10
+            for w in self._header_widgets:
+                if w.isHidden():
+                    continue
+                w.move(int(x), int((self.HEADER - w.height()) / 2 + 2))
+                x += w.width() + 6
+            return
         x = self.width() - 14
         for w in reversed(self._header_widgets):
             if w.isHidden():
@@ -823,7 +964,8 @@ class HoloPanel(QWidget):
             p.setFont(px_font(11, QFont.Weight.DemiBold, spacing=2.6))
             fm = p.fontMetrics()
             if right:
-                room = max(10.0, W - 46 - code_w - 16)
+                hl = self._header_left()
+                room = max(10.0, W - 46 - code_w - hl - 4)
                 p.setPen(QPen(qcol(C.WHITE)))
                 p.drawText(QRectF(W - 46 - room, 5, room, 20),
                            Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight,
@@ -831,7 +973,7 @@ class HoloPanel(QWidget):
                 if code_w:
                     p.setFont(px_font(10, mono=True))
                     p.setPen(QPen(qcol(C.AMB)))
-                    p.drawText(QRectF(12, 5, code_w, 20), Qt.AlignmentFlag.AlignVCenter, self._code)
+                    p.drawText(QRectF(hl, 5, code_w, 20), Qt.AlignmentFlag.AlignVCenter, self._code)
             else:
                 hr = self._header_right()
                 tx = 44 if self._index else 26
@@ -1073,6 +1215,16 @@ class DataRow(QWidget):
         self._value, self._colour = value, colour
         self.update()
 
+    def contextMenuEvent(self, event):
+        menu = QMenu(self)
+        menu.setStyleSheet(menu_css())
+        act_val = menu.addAction("Copy Value")
+        act_val.setEnabled(bool(self._value))
+        act_val.triggered.connect(lambda: copy_to_clipboard(self._value))
+        act_row = menu.addAction("Copy Row")
+        act_row.triggered.connect(lambda: copy_to_clipboard(f"{self._key}: {self._value}"))
+        menu.exec(event.globalPos())
+
     def paintEvent(self, _):
         p = QPainter(self)
         if not p.isActive():
@@ -1170,6 +1322,15 @@ def paint_icon(p: QPainter, kind: str, r: QRectF, col: QColor) -> None:
                                  QPointF(cx, cy - s * 0.7), QPointF(cx, cy + s * 0.7),
                                  QPointF(cx - s * 0.4, cy + s * 0.3), QPointF(cx - s * 0.8, cy + s * 0.3)]))
         p.drawArc(QRectF(cx - s * 0.3, cy - s * 0.5, s * 0.8, s * 1.0), -60 * 16, 120 * 16)
+    elif kind == "copy":
+        p.drawRect(QRectF(cx - s * 0.65, cy - s * 0.65, s * 0.9, s * 1.0))
+        p.drawRect(QRectF(cx - s * 0.25, cy - s * 0.25, s * 0.9, s * 1.0))
+    elif kind == "check":
+        p.drawLine(QLineF(cx - s * 0.55, cy + s * 0.05, cx - s * 0.1, cy + s * 0.5))
+        p.drawLine(QLineF(cx - s * 0.1, cy + s * 0.5, cx + s * 0.6, cy - s * 0.45))
+    elif kind == "paste":
+        p.drawRect(QRectF(cx - s * 0.55, cy - s * 0.45, s * 1.1, s * 1.2))
+        p.drawRect(QRectF(cx - s * 0.25, cy - s * 0.75, s * 0.5, s * 0.3))
 
 
 class IconButton(QPushButton):
@@ -1497,6 +1658,23 @@ class RoutineRow(QWidget):
         else:
             self.clicked.emit(r["id"])
 
+    def contextMenuEvent(self, event):
+        r = self._routine
+        if not r:
+            return
+        name = str(r.get("name") or "")
+        when = str(r.get("_when") or "")
+        menu = QMenu(self)
+        menu.setStyleSheet(menu_css())
+        act_name = menu.addAction("Copy Name")
+        act_name.setEnabled(bool(name))
+        act_name.triggered.connect(lambda: copy_to_clipboard(name))
+        act_sched = menu.addAction("Copy Schedule")
+        sched = f"{name} — {when}" if when else name
+        act_sched.setEnabled(bool(sched))
+        act_sched.triggered.connect(lambda: copy_to_clipboard(sched))
+        menu.exec(event.globalPos())
+
     def enterEvent(self, e):
         super().enterEvent(e)
         self.update()
@@ -1563,6 +1741,28 @@ class TaskRow(QWidget):
     def mousePressEvent(self, e):
         if self._task and e.button() == Qt.MouseButton.LeftButton:
             self.clicked.emit(self._task["id"])
+
+    def contextMenuEvent(self, event):
+        t = self._task
+        if not t:
+            return
+        title = str(t.get("title") or "")
+        status = str(t.get("status") or "")
+        last = ""
+        for ev in reversed(t.get("events") or []):
+            if ev.get("kind") in ("progress", "tool", "note", "finding") or status in ("failed", "waiting_quota"):
+                last = str(ev.get("text") or "")
+                break
+        summary = " — ".join(part for part in (title, status, last) if part)
+        menu = QMenu(self)
+        menu.setStyleSheet(menu_css())
+        act_title = menu.addAction("Copy Title")
+        act_title.setEnabled(bool(title))
+        act_title.triggered.connect(lambda: copy_to_clipboard(title))
+        act_sum = menu.addAction("Copy Summary")
+        act_sum.setEnabled(bool(summary))
+        act_sum.triggered.connect(lambda: copy_to_clipboard(summary))
+        menu.exec(event.globalPos())
 
     def enterEvent(self, e):
         super().enterEvent(e)

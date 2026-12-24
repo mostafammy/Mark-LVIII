@@ -43,9 +43,9 @@ class VectorTests(unittest.TestCase):
         self.assertEqual(FACE_THRESHOLDS[Sensitivity.parse("Strict")], 0.48)
         self.assertEqual(FACE_THRESHOLDS[Sensitivity.STANDARD], 0.38)
         self.assertEqual(FACE_THRESHOLDS[Sensitivity.BALANCED], 0.42)
-        self.assertEqual(VOICE_THRESHOLDS[Sensitivity.STANDARD], 0.48)
-        self.assertEqual(VOICE_THRESHOLDS[Sensitivity.BALANCED], 0.55)
-        self.assertEqual(VOICE_THRESHOLDS[Sensitivity.STRICT], 0.62)
+        self.assertEqual(VOICE_THRESHOLDS[Sensitivity.STANDARD], 0.38)
+        self.assertEqual(VOICE_THRESHOLDS[Sensitivity.BALANCED], 0.45)
+        self.assertEqual(VOICE_THRESHOLDS[Sensitivity.STRICT], 0.54)
 
 
 if __name__ == "__main__":

@@ -52,6 +52,7 @@ from gui.theme import (
     _OS,
     _RIGHT_W,
     _read_full_config,
+    apply_selection_palette,
     apply_ui_accent,
     current_palette,
     retheme_all_widgets,
@@ -63,9 +64,11 @@ from gui.hud import (
     HudCanvas,
 )
 from gui.widgets import (
+    CommandInput,
     FileDropZone,
     LogWidget,
     MetricBar,
+    SelectableTextEdit,
     _CameraPreview,
     _FILE_ICONS,
     _file_category,
@@ -88,7 +91,8 @@ from gui.providers_panel import (
 
 from PyQt6.QtWidgets import QGridLayout
 
-from gui.style import DISPLAY_CSS, btn_css, hud_font, px_font, scroll_css
+from gui.style import DISPLAY_CSS, btn_css, hud_font, make_selectable, menu_css, px_font, scroll_css
+from gui.cursor_glow import CursorGlowOverlay
 from gui.look import LOOK, AppearanceOverlay, Dock, DockButton, HudRoot, connector
 from gui.overlays import _framed as _hud_framed
 _hud_framed(AppearanceOverlay)
@@ -111,6 +115,7 @@ class MainWindow(QMainWindow):
     _image_open_sig  = pyqtSignal(str, str)   # still picture on the HUD: path, title
     _wake_btns_sig   = pyqtSignal()          # wake state resolved off-thread
     _voice_lock_btn_sig = pyqtSignal()      # Voice Lock service attached / refreshed
+    _open_voice_enroll_sig = pyqtSignal(object)  # non-owner VoiceLockOverlay spec
     _video_close_sig = pyqtSignal()
     _video_mute_sig  = pyqtSignal(bool)
     _video_seek_sig  = pyqtSignal(float, bool)          # seconds, relative
@@ -122,6 +127,7 @@ class MainWindow(QMainWindow):
     _quiz_sig       = pyqtSignal(str, object, object)  # (topic, questions, grader)
     _quiz_hide_sig  = pyqtSignal()
     _review_sig     = pyqtSignal(str, str, object, object)  # document review payload
+    _screen_activity_sig = pyqtSignal(bool, float)          # cursor glow screen seeing/acting
 
     def __init__(self, face_path: str):
         super().__init__()
@@ -136,6 +142,9 @@ class MainWindow(QMainWindow):
         _ui_color = (_cfg.get("ui_color") or "").strip()
         if _ui_color and _ui_color.lower() != DEFAULT_UI_COLOR:
             apply_ui_accent(_ui_color)
+        apply_selection_palette(QApplication.instance())
+        self.setStyleSheet(menu_css())
+        self._last_code_job_html = ""
 
         self.setWindowTitle(f"{_display} — {APP_VERSION}")
         self.setMinimumSize(_MIN_W, _MIN_H)
@@ -161,11 +170,14 @@ class MainWindow(QMainWindow):
         self.ptt_hold          = None   # callable: (held: bool) -> None — windowed chord
         self.wake_get_state    = None   # callable: () -> dict {enabled, awake, ready}
         self.voice_lock        = None   # VoiceLockService, set by JarvisLive
+        self.person_store      = None   # PersonStore, set by JarvisLive
+        self.identity_ctx      = None   # IdentityContext, set by JarvisLive
         self._muted            = False
         self._current_file: str | None = None
         self._remote_overlay: RemoteKeyOverlay | None = None
         self._customize_overlay: CustomizeOverlay | None = None
         self._voice_lock_overlay = None
+        self._people_overlay = None
 
         # Mark 58: the window's ground is painted (gui/look.HudRoot) and
         # every panel on it is transparent, so the whole window is one scene.
@@ -243,7 +255,7 @@ class MainWindow(QMainWindow):
         _vid_v.setSpacing(4)
 
         _vid_hdr = QHBoxLayout()
-        self._video_title = QLabel("▶  VIDEO")
+        self._video_title = make_selectable(QLabel("▶  VIDEO"))
         self._video_title.setFont(hud_font(9, QFont.Weight.Bold))
         self._video_title.setStyleSheet(f"color: {C.PRI}; background: transparent;")
         _vid_hdr.addWidget(self._video_title)
@@ -425,6 +437,7 @@ class MainWindow(QMainWindow):
         self._cam_frame_sig.connect(self._on_cam_frame)
         self._wake_btns_sig.connect(self._refresh_wake_btns)
         self._voice_lock_btn_sig.connect(self._refresh_voice_lock_btn)
+        self._open_voice_enroll_sig.connect(self._open_voice_enroll_for_person)
         self._video_open_sig.connect(self._on_video_open)
         self._image_open_sig.connect(self._on_image_open)
         self._video_close_sig.connect(self._on_video_close)
@@ -436,6 +449,7 @@ class MainWindow(QMainWindow):
         self._quiz_sig.connect(self._show_quiz)
         self._quiz_hide_sig.connect(self._hide_quiz)
         self._review_sig.connect(self._show_review)
+        self._screen_activity_sig.connect(self._on_screen_activity)
         self._cam_stop = threading.Event()
 
         # Camera preview overlay (child of central widget, positioned in resizeEvent)
@@ -465,6 +479,13 @@ class MainWindow(QMainWindow):
 
         # Mark 58: the start-up build, and the lines from the panels to the core.
         self._appearance_overlay = None
+        self._cursor_glow = CursorGlowOverlay()
+        _app = QApplication.instance()
+        if _app is not None:
+            _app.aboutToQuit.connect(self._cursor_glow.shutdown)
+        self._cursor_glow.set_app_state(
+            "LISTENING" if (self._ready and not self._muted) else "OFFLINE"
+        )
         LOOK.on_change(lambda _k: self._on_look_changed(_k))
         QTimer.singleShot(0, self._update_connectors)
         QTimer.singleShot(250, self._start_boot)
@@ -1263,12 +1284,12 @@ class MainWindow(QMainWindow):
         name_col = QVBoxLayout()
         name_col.setSpacing(0)
         display = self._assistant_name.upper()
-        self._title_lbl = QLabel(display)
+        self._title_lbl = make_selectable(QLabel(display))
         self._title_lbl.setFont(px_font(19, QFont.Weight.Light, spacing=3.5))
         self._title_lbl.setStyleSheet(f"color: {C.WHITE}; background: transparent;")
         self._title_lbl.setToolTip(self._subtitle(display))
         name_col.addWidget(self._title_lbl)
-        self._sub_lbl = QLabel(f"{APP_VERSION}  ·  PERSONAL AI SYSTEM")
+        self._sub_lbl = make_selectable(QLabel(f"{APP_VERSION}  ·  PERSONAL AI SYSTEM"))
         self._sub_lbl.setFont(px_font(9, QFont.Weight.DemiBold, spacing=2.2))
         self._sub_lbl.setStyleSheet(f"color: {C.PRI_DIM}; background: transparent;")
         name_col.addWidget(self._sub_lbl)
@@ -1282,12 +1303,12 @@ class MainWindow(QMainWindow):
 
         clock_col = QVBoxLayout()
         clock_col.setSpacing(0)
-        self._clock_lbl = QLabel("00:00:00")
+        self._clock_lbl = make_selectable(QLabel("00:00:00"))
         self._clock_lbl.setFont(px_font(22, QFont.Weight.Light, mono=True, spacing=1))
         self._clock_lbl.setStyleSheet(f"color: {C.WHITE}; background: transparent;")
         self._clock_lbl.setAlignment(Qt.AlignmentFlag.AlignRight)
         clock_col.addWidget(self._clock_lbl)
-        self._date_lbl = QLabel("")
+        self._date_lbl = make_selectable(QLabel(""))
         self._date_lbl.setFont(px_font(9, QFont.Weight.DemiBold, spacing=1.6))
         self._date_lbl.setStyleSheet(f"color: {C.PRI_DIM}; background: transparent;")
         self._date_lbl.setAlignment(Qt.AlignmentFlag.AlignRight)
@@ -1428,7 +1449,7 @@ class MainWindow(QMainWindow):
             row.hide()
             rows_lay.addWidget(row)
             self._task_rows.append(row)
-        self._tasks_empty = QLabel("No background tasks yet.")
+        self._tasks_empty = make_selectable(QLabel("No background tasks yet."))
         self._tasks_empty.setFont(px_font(10))
         self._tasks_empty.setWordWrap(True)
         self._tasks_empty.setStyleSheet(f"color: {C.TEXT_DIM}; background: transparent;")
@@ -1463,8 +1484,8 @@ class MainWindow(QMainWindow):
             row.hide()
             r_lay.addWidget(row)
             self._routine_rows.append(row)
-        self._routines_empty = QLabel("No routines yet. Ask for one by voice — "
-                                      "\"every weekday at 08:30, tell me the weather\".")
+        self._routines_empty = make_selectable(QLabel("No routines yet. Ask for one by voice — "
+                                      "\"every weekday at 08:30, tell me the weather\"."))
         self._routines_empty.setFont(px_font(10))
         self._routines_empty.setWordWrap(True)
         self._routines_empty.setStyleSheet(f"color: {C.TEXT_DIM}; background: transparent;")
@@ -1638,7 +1659,12 @@ class MainWindow(QMainWindow):
         comm = HoloPanel("COMMUNICATIONS", "LOG")
         comm.set_side("right", 6)
         self._comm_panel = comm
+        self._log_copy_btn = IconButton("copy", 20)
+        self._log_copy_btn.setToolTip("Copy selected text (or full log)")
+        self._log_copy_btn.clicked.connect(self._copy_log)
+        comm.add_header_widget(self._log_copy_btn)
         self._log = LogWidget()
+        self._log.send_to_input.connect(self._insert_into_input)
         comm.body.addWidget(self._log)
         lay.addWidget(comm, stretch=1)
 
@@ -1649,7 +1675,7 @@ class MainWindow(QMainWindow):
         self._drop_zone.file_selected.connect(self._on_file_selected)
         cmd.body.addWidget(self._drop_zone)
 
-        self._file_hint = QLabel("No file loaded")
+        self._file_hint = make_selectable(QLabel("No file loaded"))
         self._file_hint.setFont(px_font(10))
         self._file_hint.setStyleSheet(f"color: {C.TEXT_DIM}; background: transparent;")
         self._file_hint.setWordWrap(True)
@@ -1751,6 +1777,10 @@ class MainWindow(QMainWindow):
         self._voice_lock_btn = _row(QPushButton())
         self._voice_lock_btn.clicked.connect(self._open_voice_lock)
         self._refresh_voice_lock_btn()
+
+        self._people_btn = _row(QPushButton("👥  PEOPLE"))
+        self._people_btn.setStyleSheet(self._BTN_DIM)
+        self._people_btn.clicked.connect(self._open_people)
 
         self._hud_btn = _row(QPushButton())
         self._hud_btn.clicked.connect(self._toggle_hud_style)
@@ -1900,18 +1930,16 @@ class MainWindow(QMainWindow):
         prompt.setStyleSheet(f"color: {C.PRI}; background: transparent;")
         row.addWidget(prompt)
 
-        self._input = QLineEdit()
+        self._input = CommandInput()
         self._input.setPlaceholderText("Type a command or question…")
         self._input.setFont(px_font(13))
-        self._input.setStyleSheet(f"""
-            QLineEdit {{
-                background: transparent; color: {C.WHITE};
-                border: none; padding: 0;
-                selection-background-color: {C.PRI_GHO};
-            }}
-        """)
         self._input.returnPressed.connect(self._send)
         row.addWidget(self._input, stretch=1)
+
+        self._paste_btn = IconButton("paste", 28)
+        self._paste_btn.setToolTip("Paste from clipboard  [Ctrl/Cmd+V]")
+        self._paste_btn.clicked.connect(self._paste_to_input)
+        row.addWidget(self._paste_btn)
 
         send = IconButton("send", 32)
         send.setToolTip("Send  [Enter]")
@@ -1932,27 +1960,23 @@ class MainWindow(QMainWindow):
         self._content_title_lbl = PanelText(w, "title")
         self._content_ts_lbl = PanelText(w, "code")
 
+        self._content_copy_btn = IconButton("copy", 22)
+        self._content_copy_btn.setToolTip("Copy selected text (or full content)")
+        self._content_copy_btn.clicked.connect(self._copy_content)
+        w.add_header_widget(self._content_copy_btn)
+
         dismiss = IconButton("close", 22)
         dismiss.setToolTip("Dismiss")
         dismiss.clicked.connect(w.hide)
         w.add_header_widget(dismiss)
 
-        self._content_display = QTextEdit()
-        self._content_display.setReadOnly(True)
+        self._content_display = SelectableTextEdit()
         self._content_display.setFont(px_font(13))
         self._content_display.setMinimumHeight(60)
-        self._content_display.setFrameShape(QFrame.Shape.NoFrame)
         self._content_display.setSizePolicy(
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding
         )
-        self._content_display.setStyleSheet(f"""
-            QTextEdit {{
-                background: transparent;
-                color: {C.TEXT};
-                border: none;
-                selection-background-color: {C.PRI_GHO};
-            }}
-        """ + scroll_css())
+        self._content_display.send_to_input.connect(self._insert_into_input)
         w.body.addWidget(self._content_display)
         return w
 
@@ -1987,6 +2011,7 @@ class MainWindow(QMainWindow):
         label, dash, rest = str(title or "").partition(" — ")
         self._content_title_lbl.setText((label.upper() + dash + rest)[:48])
         self._content_ts_lbl.setText(_time.strftime("%H:%M:%S"))
+        self._last_code_job_html = ""
         self._content_display.setPlainText(text)
         self._content_display.moveCursor(
             self._content_display.textCursor().MoveOperation.Start
@@ -2069,7 +2094,24 @@ class MainWindow(QMainWindow):
         self._content_ts_lbl.setText(_time.strftime("%H:%M:%S"))
         bar = self._content_display.verticalScrollBar()
         keep = 0 if first else bar.value()
-        self._content_display.setHtml("".join(parts))
+        html = "".join(parts)
+        if not first and html == self._last_code_job_html:
+            self._reveal_below_hud(self._content_panel, 260)
+            return
+        self._last_code_job_html = html
+        prev_sel = None
+        if not first:
+            cur = self._content_display.textCursor()
+            if cur.hasSelection():
+                prev_sel = (cur.anchor(), cur.position())
+        self._content_display.setHtml(html)
+        if prev_sel is not None:
+            doc = self._content_display.document()
+            max_pos = max(0, doc.characterCount() - 1)
+            nc = self._content_display.textCursor()
+            nc.setPosition(min(prev_sel[0], max_pos))
+            nc.setPosition(min(prev_sel[1], max_pos), nc.MoveMode.KeepAnchor)
+            self._content_display.setTextCursor(nc)
         # setHtml jumps to the top; put the reader back where they were.
         bar.setValue(keep)
         if first:
@@ -2152,6 +2194,7 @@ class MainWindow(QMainWindow):
         # imposing one language's rules on all of them is the bug, not the fix.
         self._content_title_lbl.setText((title or "Document")[:48])
         self._content_ts_lbl.setText(_time.strftime("%H:%M:%S"))
+        self._last_code_job_html = ""
         self._content_display.setHtml("".join(parts))
         self._content_display.moveCursor(
             self._content_display.textCursor().MoveOperation.Start)
@@ -2189,7 +2232,7 @@ class MainWindow(QMainWindow):
         lay = w.body
         lay.setSpacing(8)
 
-        self._quiz_q_lbl = QLabel("")
+        self._quiz_q_lbl = make_selectable(QLabel(""))
         self._quiz_q_lbl.setWordWrap(True)
         self._quiz_q_lbl.setFont(px_font(15))
         self._quiz_q_lbl.setStyleSheet(f"color: {C.WHITE}; background: transparent;")
@@ -2202,7 +2245,7 @@ class MainWindow(QMainWindow):
         self._quiz_answers_lay.setSpacing(5)
         lay.addWidget(self._quiz_answers)
 
-        self._quiz_note_lbl = QLabel("")
+        self._quiz_note_lbl = make_selectable(QLabel(""))
         self._quiz_note_lbl.setWordWrap(True)
         self._quiz_note_lbl.setFont(px_font(12))
         self._quiz_note_lbl.setStyleSheet(f"color: {C.TEXT_MED}; background: transparent;")
@@ -2469,7 +2512,11 @@ class MainWindow(QMainWindow):
         root = self.centralWidget()
         root.update()
         for w in root.findChildren(QWidget):
+            if isinstance(w, HoloPanel):
+                w._place_header()
             w.update()
+        if hasattr(self, "_cursor_glow") and self._cursor_glow is not None:
+            self._cursor_glow.refresh_look()
         QTimer.singleShot(0, self._update_connectors)
 
     def _open_appearance(self) -> None:
@@ -3093,7 +3140,15 @@ class MainWindow(QMainWindow):
         if self.on_audio_device_change:
             self.on_audio_device_change()
 
-    # ── Voice Lock ───────────────────────────────────────────────────────────
+    # ── Voice Lock & Recognized People ───────────────────────────────────────
+
+    def _pin_check(self) -> bool:
+        from gui.pin_dialog import needs_owner_pin, prompt_owner_pin
+
+        vl_active = bool(self.voice_lock is not None and self.voice_lock.active)
+        if not needs_owner_pin(self.person_store, self.identity_ctx, vl_active):
+            return True
+        return prompt_owner_pin(self)
 
     def _open_voice_lock(self):
         if self.voice_lock is None:
@@ -3103,10 +3158,82 @@ class MainWindow(QMainWindow):
             return
         from gui.voice_lock_overlay import VoiceLockOverlay
 
-        ov = VoiceLockOverlay(self.voice_lock, parent=self.centralWidget())
+        ov = VoiceLockOverlay(
+            self.voice_lock,
+            parent=self.centralWidget(),
+            pin_check=self._pin_check,
+            on_log=self._log.append_log,
+        )
         ov.closed.connect(self._refresh_voice_lock_btn)
         self._show_popup(ov, ov._OW, 560)
         self._voice_lock_overlay = ov       # keep a reference so it isn't GC'd
+
+    def _open_voice_enroll_for_person(self, spec: object):
+        if self.voice_lock is None or not isinstance(spec, dict):
+            return
+        from gui.voice_lock_overlay import VoiceLockOverlay
+
+        ov = VoiceLockOverlay(
+            self.voice_lock,
+            parent=self.centralWidget(),
+            target_person=spec,
+            on_log=self._log.append_log,
+        )
+        ov.closed.connect(self._refresh_voice_lock_btn)
+        self._show_popup(ov, ov._OW, 480)
+        self._voice_lock_overlay = ov
+
+    def _open_people(self):
+        if self.person_store is None:
+            self._log.append_log(
+                "SYS: People management is still initialising — please try again in a moment."
+            )
+            return
+        if not self._pin_check():
+            self._log.append_log("SYS: Owner PIN required to open Recognized People.")
+            return
+        from gui.people_overlay import PeopleOverlay
+
+        def _enroll_face(rec):
+            import threading
+
+            def _work():
+                try:
+                    from plugins import face_lock as _fl
+                    ok, msg = _fl._service().enroll_person(
+                        rec.person_id,
+                        rec.name,
+                        rec.role,
+                        expires_at=rec.expires_at,
+                        session_only=rec.session_only,
+                        notes=rec.notes,
+                    )
+                    self._log.append_log(f"SYS: {msg}")
+                except Exception as exc:
+                    self._log.append_log(f"SYS: Face enrollment failed: {exc}")
+
+            threading.Thread(target=_work, daemon=True, name=f"face-enroll-{rec.person_id}").start()
+
+        def _enroll_voice(rec):
+            self._open_voice_enroll_for_person(
+                {
+                    "person_id": rec.person_id,
+                    "name": rec.name,
+                    "role": rec.role.value,
+                    "expires_at": rec.expires_at,
+                    "session_only": rec.session_only,
+                    "notes": rec.notes,
+                }
+            )
+
+        ov = PeopleOverlay(
+            self.person_store,
+            face_enroll_cb=_enroll_face,
+            voice_enroll_cb=_enroll_voice,
+            parent=self.centralWidget(),
+        )
+        self._show_popup(ov, ov._OW, 580)
+        self._people_overlay = ov
 
     # ── Engine & providers ───────────────────────────────────────────────────
 
@@ -3251,6 +3378,56 @@ class MainWindow(QMainWindow):
             self._mute_btn.set_look("mic", "MIC ACTIVE", "GREEN")
         self._refresh_status_strip()
 
+    def _flash_copy_btn(self, btn: IconButton) -> None:
+        btn.set_look("check", colour="GREEN")
+
+        def _reset():
+            try:
+                btn.set_look("copy", colour=None)
+            except RuntimeError:
+                pass
+
+        QTimer.singleShot(1200, _reset)
+
+    def _copy_log(self) -> None:
+        if self._log.copy_selected_or_all():
+            self._flash_copy_btn(self._log_copy_btn)
+
+    def _copy_content(self) -> None:
+        if self._content_display.copy_selected_or_all():
+            self._flash_copy_btn(self._content_copy_btn)
+
+    def _can_paste_to_input(self) -> bool:
+        if hasattr(self, "_lock_screen") and self._lock_screen is not None and self._lock_screen.isVisible():
+            return False
+        if hasattr(self, "_overlay") and self._overlay is not None and self._overlay.isVisible():
+            return False
+        inp = getattr(self, "_input", None)
+        return inp is not None and not inp.isHidden() and inp.isEnabled()
+
+    def _paste_to_input(self) -> None:
+        if not self._can_paste_to_input():
+            return
+        self._input.setFocus(Qt.FocusReason.ShortcutFocusReason)
+        self._input.paste()
+
+    def _insert_into_input(self, text: str) -> None:
+        norm = CommandInput.normalize_paste_text(text or "")
+        if not norm or not self._can_paste_to_input():
+            return
+        self._input.setFocus(Qt.FocusReason.ShortcutFocusReason)
+        existing = self._input.text()
+        if existing and not existing[-1].isspace() and self._input.cursorPosition() == len(existing):
+            norm = " " + norm
+        self._input.insert(norm)
+
+    def keyPressEvent(self, event):
+        if event.matches(QKeySequence.StandardKey.Paste) and self._can_paste_to_input():
+            self._paste_to_input()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
     def _send(self):
         txt = self._input.text().strip()
         if not txt: return
@@ -3264,6 +3441,17 @@ class MainWindow(QMainWindow):
         self.hud.speaking = (state == "SPEAKING")
         if hasattr(self, "_state_chip"):
             self._state_chip.set_state(state)
+        if hasattr(self, "_cursor_glow") and self._cursor_glow is not None:
+            self._cursor_glow.set_app_state(state)
+
+    def _on_screen_activity(self, active: bool, hold_seconds: float) -> None:
+        if hasattr(self, "_cursor_glow") and self._cursor_glow is not None:
+            self._cursor_glow.set_screen_activity(active, hold_seconds)
+
+    def closeEvent(self, e) -> None:
+        if hasattr(self, "_cursor_glow") and self._cursor_glow is not None:
+            self._cursor_glow.shutdown()
+        super().closeEvent(e)
 
     def _check_config(self) -> bool:
         d = _read_full_config()

@@ -190,6 +190,26 @@ class VoiceGateTests(unittest.TestCase):
         self.assertEqual(self.gate.flush_on_release(), [])
         self.assertEqual(self.gate.state, GateState.IDLE)
 
+    def test_verify_pcm_excludes_preroll_and_trailing_silence(self) -> None:
+        preroll = silence(0.32)
+        spoken = speech(0.6)
+        trailing = silence(0.5)
+
+        _feed(self.gate, preroll)
+        ev = _feed(self.gate, spoken + trailing)
+        verifies = [e for e in ev if isinstance(e, Verify)]
+        self.assertEqual(len(verifies), 1)
+        expected_speech = np.concatenate(spoken)
+        self.assertTrue(np.array_equal(verifies[0].pcm, expected_speech))
+
+        resolved = self.gate.resolve(True)
+        self.assertEqual(len(resolved), 1)
+        self.assertIsInstance(resolved[0], Forward)
+        expected_forward = preroll + spoken + trailing
+        self.assertEqual(len(resolved[0].blocks), len(expected_forward))
+        for got, exp in zip(resolved[0].blocks, expected_forward):
+            self.assertTrue(np.array_equal(got, exp))
+
 
 if __name__ == "__main__":
     unittest.main()

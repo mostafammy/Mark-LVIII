@@ -178,8 +178,25 @@ you.
   microphone audio so only the owner's voice reaches the assistant (including
   single-utterance wake-word commands).
 * Biometric profiles are stored locally (`0600`, git-ignored) in
-  `config/owner_face.json` and `config/owner_voice.json`, separate from
+  `config/security_profiles.json` (with one-time automatic migration from
+  `config/owner_face.json` and `config/owner_voice.json`), separate from
   `config/api_keys.json`.
+* **Multi-Person Profiles (`Owner` / `Trusted` / `Guest`)**: as the verified
+  owner, say e.g. *"Jarvis, recognize my friend Alex as a guest"* (via the
+  owner-only `people_access` plugin) or open **CONTROLS → 👥 PEOPLE** to add
+  people with optional expiry (`permanent`, `24h`, `session`) and context notes.
+  - **Guest** (default): safe conversational/info tools only (`web_search`,
+    `weather_report`, `youtube_video`, `video_player`, `flight_finder`,
+    `system_status`, `close_camera`) — blocked from files, system/dev tools, and
+    owner memory.
+  - **Trusted**: normal tools allowed; managing recognized people remains
+    owner-only.
+  - When an `UNLOCK PIN` is set and non-owner profiles exist (or a non-owner is
+    active), opening **👥 PEOPLE** or weakening **VOICE LOCK** / **FACE LOCK**
+    settings requires your Owner PIN first.
+  - Known non-owner names, roles, and optional context notes are shared in the
+    system prompt (`[RECOGNIZED PEOPLE]`), and live speaker switches send
+    non-interrupting `[ACTIVE_SPEAKER]` context on Gemini Live sessions.
 
 ### 🩹 Fixes
 

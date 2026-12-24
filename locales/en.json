@@ -14,5 +14,6 @@
   "ui.lock.licence_hint": "Your unlock PIN",
   "ui.lock.unlock": "UNLOCK",
   "ui.lock.wrong": "That is not the unlock PIN.",
-  "ui.lock.wait": "Too many tries. Try again in {seconds} s."
+  "ui.lock.wait": "Too many tries. Try again in {seconds} s.",
+  "ui.lock.scan_face": "SCAN FACE"
 }

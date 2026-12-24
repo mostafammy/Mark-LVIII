@@ -1984,6 +1984,46 @@ def is_own_pid(pid: int) -> bool:
 
 
 # ---------------------------------------------------------------------------
+# Click-through HUD overlays (e.g. cursor glow)
+#
+# These belong to our PID so Quartz/EnumWindows/X11 would otherwise count them
+# as JARVIS's own UI — refusing clicks near them and painting grey boxes over
+# them in screenshots. Registering a window ID or title here excludes it.
+# ---------------------------------------------------------------------------
+_OVERLAY_LOCK = threading.Lock()
+_OVERLAY_WIDS: set[int] = set()
+_OVERLAY_TITLES: set[str] = set()
+
+
+def register_overlay_window(wid: int = 0, title: str = "") -> None:
+    """Exclude a click-through overlay window from self-occlusion checks."""
+    with _OVERLAY_LOCK:
+        if wid and int(wid) > 0:
+            _OVERLAY_WIDS.add(int(wid))
+        if title:
+            _OVERLAY_TITLES.add(str(title))
+
+
+def unregister_overlay_window(wid: int = 0, title: str = "") -> None:
+    """Remove a previously registered click-through overlay window."""
+    with _OVERLAY_LOCK:
+        if wid:
+            _OVERLAY_WIDS.discard(int(wid))
+        if title:
+            _OVERLAY_TITLES.discard(str(title))
+
+
+def is_overlay_window(wid: int = 0, title: str = "") -> bool:
+    """True when (wid, title) matches a registered click-through overlay."""
+    with _OVERLAY_LOCK:
+        if wid and int(wid) in _OVERLAY_WIDS:
+            return True
+        if title and str(title) in _OVERLAY_TITLES:
+            return True
+    return False
+
+
+# ---------------------------------------------------------------------------
 # Which window is where, on each platform
 #
 # The actuator asks two questions before it touches anything: "whose window is
@@ -2004,6 +2044,11 @@ def _quartz_windows(normal_layer_only: bool = True) -> list[tuple[int, tuple]]:
     for entry in Quartz.CGWindowListCopyWindowInfo(options,
                                                    Quartz.kCGNullWindowID) or []:
         try:
+            if is_overlay_window(
+                wid=int(entry.get("kCGWindowNumber", 0) or 0),
+                title=str(entry.get("kCGWindowName") or ""),
+            ):
+                continue
             if normal_layer_only and int(entry.get("kCGWindowLayer", 0)) != 0:
                 continue
             if float(entry.get("kCGWindowAlpha", 1.0)) <= 0.01:
@@ -2101,7 +2146,7 @@ def _win_pid_at(x: int, y: int) -> int:
     from ctypes import wintypes
     user32 = _user32()
     hwnd = user32.WindowFromPoint(wintypes.POINT(int(x), int(y)))
-    if not hwnd:
+    if not hwnd or is_overlay_window(wid=int(hwnd)):
         return 0
     pid = wintypes.DWORD(0)
     user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
@@ -2158,6 +2203,8 @@ def own_window_rects() -> list[tuple[int, int, int, int]]:
 
             def visit(hwnd, _param):
                 try:
+                    if is_overlay_window(wid=int(hwnd)):
+                        return True
                     if not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd):
                         return True
                     pid = wintypes.DWORD(0)
@@ -2188,6 +2235,8 @@ def own_window_rects() -> list[tuple[int, int, int, int]]:
                 disp.intern_atom("_NET_CLIENT_LIST"), X.AnyPropertyType)
             found = []
             for wid in (clients.value if clients is not None else []):
+                if is_overlay_window(wid=int(wid)):
+                    continue
                 window = disp.create_resource_object("window", int(wid))
                 if _x11_pid(disp, window) != me:
                     continue
@@ -2214,6 +2263,8 @@ def _x11_stacking_owner_at() -> Optional[Callable[[int, int], int]]:
             disp.intern_atom("_NET_CLIENT_LIST_STACKING"), X.AnyPropertyType)
         windows: list[tuple[int, tuple]] = []
         for wid in reversed(list(stack.value if stack is not None else [])):
+            if is_overlay_window(wid=int(wid)):
+                continue
             window = disp.create_resource_object("window", int(wid))
             try:
                 geometry = window.get_geometry()

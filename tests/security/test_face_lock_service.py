@@ -12,6 +12,13 @@ import unittest
 import numpy as np
 
 from core import cameras, inputlock
+from core.security.identity import (
+    ANONYMOUS_GUEST,
+    IdentityContext,
+    IdentityMatch,
+    OWNER_DEFAULT,
+)
+from core.security.person_store import PersonStore, Role
 from core.security.ports import Face, LockPort
 from core.security.presence import Observation
 from core.security.profile_store import ProfileStore
@@ -103,6 +110,20 @@ class InputLockAdapterTests(unittest.TestCase):
         self.assertFalse(enroll_lock.held_by_me())
         self.assertFalse(enroll_lock.any_held())
 
+    def test_on_wake_and_empty_frame_clear_preview(self) -> None:
+        wakes: list[str] = []
+        frames: list[bytes] = []
+        inputlock.bind_screen(lambda _s: None, lambda: None, frames.append)
+        inputlock.on_wake(lambda: wakes.append("ok"))
+        inputlock.hold("face_lock", "FACE LOCK", "Locked")
+
+        inputlock.frame("face_lock", b"jpg-bytes")
+        inputlock.frame("face_lock", b"")
+        inputlock.request_wake()
+
+        self.assertEqual(frames, [b"jpg-bytes", b""])
+        self.assertEqual(wakes, ["ok"])
+
 
 class FaceLockServiceTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -132,6 +153,8 @@ class FaceLockServiceTests(unittest.TestCase):
         camera_factory=None,
         settings=None,
         sleep=None,
+        idle_seconds=None,
+        scan_window_s=12.0,
     ):
         from core.security.face_lock_service import FaceLockService, FaceLockSettings
 
@@ -151,6 +174,8 @@ class FaceLockServiceTests(unittest.TestCase):
                 log=self.logs.append,
                 enroll_lock=elk,
                 sleep=sleep or (lambda _dt: None),
+                idle_seconds=idle_seconds,
+                scan_window_s=scan_window_s,
             ),
             lk,
             elk,
@@ -532,6 +557,283 @@ class FaceLockServiceTests(unittest.TestCase):
         err_logs = [m for m in self.logs if "missing yunet.onnx" in m]
         self.assertEqual(len(err_logs), 2, self.logs)
 
+    def test_hybrid_idle_below_timeout_never_opens_camera(self) -> None:
+        self._enroll_owner()
+        opened = {"count": 0}
+
+        def cam_factory():
+            opened["count"] += 1
+            return FakeCamera([self.frame])
+
+        svc, lock, _, _ = self._make_service(
+            camera_factory=cam_factory,
+            idle_seconds=lambda: 30.0,
+        )
+        svc._watch_step()
+
+        self.assertEqual(opened["count"], 0)
+        self.assertFalse(lock.held_by_me())
+
+    def test_hybrid_idle_owner_present_releases_and_snoozes(self) -> None:
+        self._enroll_owner()
+        owner_face = Face(box=(0, 0, 10, 10), score=0.95)
+        engine = FakeEngine([[(owner_face, _unit(0))]])
+        cam = FakeCamera([self.frame, self.frame])
+        svc, lock, _, _ = self._make_service(
+            engine=engine,
+            camera=cam,
+            idle_seconds=lambda: 65.0,
+        )
+
+        svc._watch_step()
+        self.assertEqual(cam.reads, 1)
+        self.assertTrue(cam.released)
+        self.assertFalse(lock.held_by_me())
+
+        self.clock.advance(59.0)
+        svc._watch_step()
+        self.assertEqual(cam.reads, 1)  # still snoozed
+
+        self.clock.advance(2.0)
+        svc._watch_step()
+        self.assertEqual(cam.reads, 2)  # re-checked after away_timeout
+        self.assertFalse(lock.held_by_me())
+
+    def test_hybrid_idle_empty_locks_and_releases_camera(self) -> None:
+        self._enroll_owner()
+        engine = FakeEngine([[]])
+        cam = FakeCamera([self.frame])
+        svc, lock, _, _ = self._make_service(
+            engine=engine,
+            camera=cam,
+            idle_seconds=lambda: 60.0,
+        )
+
+        svc._watch_step()
+        self.assertTrue(cam.released)
+        self.assertTrue(lock.held_by_me())
+        self.assertEqual(lock.holds[-1], ("FACE LOCK", "Away — locked"))
+
+    def test_hybrid_idle_stranger_locks_and_releases_camera(self) -> None:
+        self._enroll_owner()
+        stranger_face = Face(box=(0, 0, 10, 10), score=0.95)
+        engine = FakeEngine([[(stranger_face, _unit(3))]])
+        cam = FakeCamera([self.frame])
+        svc, lock, _, _ = self._make_service(
+            engine=engine,
+            camera=cam,
+            idle_seconds=lambda: 60.0,
+        )
+
+        svc._watch_step()
+        self.assertTrue(cam.released)
+        self.assertTrue(lock.held_by_me())
+        self.assertEqual(lock.holds[-1], ("FACE LOCK", "Stranger detected — locked"))
+
+    def test_hybrid_idle_unavailable_logs_once_and_does_not_lock(self) -> None:
+        self._enroll_owner()
+        cam = FakeCamera([None] * 10)
+        svc, lock, _, _ = self._make_service(
+            camera=cam,
+            idle_seconds=lambda: 65.0,
+        )
+
+        svc._watch_step()
+        self.clock.advance(61.0)
+        svc._watch_step()
+
+        self.assertTrue(cam.released)
+        self.assertFalse(lock.held_by_me())
+        unavailable_logs = [m for m in self.logs if "camera unavailable" in m]
+        self.assertEqual(len(unavailable_logs), 1, self.logs)
+
+    def test_hybrid_pin_unlock_disarmed_does_not_lock_and_rearms_on_owner(self) -> None:
+        self._enroll_owner()
+        owner_face = Face(box=(0, 0, 10, 10), score=0.95)
+        stranger_face = Face(box=(0, 0, 10, 10), score=0.95)
+        engine = FakeEngine(
+            [
+                [],
+                [(stranger_face, _unit(3))],
+                [(owner_face, _unit(0))],
+            ]
+        )
+        cam = FakeCamera([self.frame, self.frame, self.frame])
+        svc, lock, _, _ = self._make_service(
+            engine=engine,
+            camera=cam,
+            idle_seconds=lambda: 120.0,
+        )
+        lock.hold("FACE LOCK", "Locked")
+        lock.release()  # external PIN unlock
+        svc._scan_step()  # disarms monitor
+
+        self.assertFalse(svc.status()["armed"])
+
+        # EMPTY while disarmed: does not lock.
+        svc._watch_step()
+        self.assertFalse(lock.held_by_me())
+        self.assertFalse(svc.status()["armed"])
+
+        # STRANGER while disarmed: still does not lock.
+        self.clock.advance(61.0)
+        svc._watch_step()
+        self.assertFalse(lock.held_by_me())
+        self.assertFalse(svc.status()["armed"])
+
+        # OWNER seen: re-arms auto-lock.
+        self.clock.advance(61.0)
+        svc._watch_step()
+        self.assertFalse(lock.held_by_me())
+        self.assertTrue(svc.status()["armed"])
+
+    def test_hybrid_return_from_pause_checks_face_and_locks_stranger(self) -> None:
+        self._enroll_owner()
+        owner_face = Face(box=(0, 0, 10, 10), score=0.95)
+        stranger_face = Face(box=(0, 0, 10, 10), score=0.95)
+        idle_val = {"s": 5.0}
+        engine = FakeEngine(
+            [
+                [(owner_face, _unit(0))],
+                [(stranger_face, _unit(3))],
+            ]
+        )
+        cam = FakeCamera([self.frame, self.frame])
+        svc, lock, _, _ = self._make_service(
+            engine=engine,
+            camera=cam,
+            idle_seconds=lambda: idle_val["s"],
+        )
+
+        # Continuous activity below 15s never opens the camera.
+        svc._watch_step()
+        idle_val["s"] = 10.0
+        svc._watch_step()
+        idle_val["s"] = 0.2
+        svc._watch_step()
+        self.assertEqual(cam.reads, 0)
+
+        # Pause >= 15s then resume -> verifies owner, logs, stays unlocked.
+        idle_val["s"] = 20.0
+        svc._watch_step()
+        self.assertEqual(cam.reads, 0)
+        idle_val["s"] = 0.1
+        svc._watch_step()
+        self.assertEqual(cam.reads, 1)
+        self.assertTrue(cam.released)
+        self.assertFalse(lock.held_by_me())
+        self.assertTrue(any("activity_resumed" in m for m in self.logs), self.logs)
+
+        # Second pause >= 15s then stranger moves mouse -> locks.
+        idle_val["s"] = 18.0
+        svc._watch_step()
+        idle_val["s"] = 0.0
+        svc._watch_step()
+        self.assertEqual(cam.reads, 2)
+        self.assertTrue(cam.released)
+        self.assertTrue(lock.held_by_me())
+        self.assertEqual(lock.holds[-1], ("FACE LOCK", "Unrecognized person — locked"))
+
+    def test_trigger_verification_cooldown_and_async_lock(self) -> None:
+        self._enroll_owner()
+        stranger_face = Face(box=(0, 0, 10, 10), score=0.95)
+        engine = FakeEngine([[(stranger_face, _unit(3))]])
+        cam = FakeCamera([self.frame])
+        svc, lock, _, _ = self._make_service(engine=engine, camera=cam)
+
+        started = svc.trigger_verification("unknown_voice", lock_on_stranger=True, lock_on_empty=True, cooldown_s=8.0)
+        self.assertTrue(started)
+        # Wait briefly for daemon worker to finish.
+        deadline = 50
+        while not lock.held_by_me() and deadline > 0:
+            import time as _t
+            _t.sleep(0.01)
+            deadline -= 1
+        self.assertTrue(lock.held_by_me())
+
+        # Unlock and confirm cooldown suppresses an immediate repeat trigger.
+        lock.release()
+        self.clock.advance(2.0)
+        self.assertFalse(svc.trigger_verification("unknown_voice", cooldown_s=8.0))
+
+    def test_verify_for_sensitive_tool_freshness_and_stranger_block(self) -> None:
+        self._enroll_owner()
+        owner_face = Face(box=(0, 0, 10, 10), score=0.95)
+        stranger_face = Face(box=(0, 0, 10, 10), score=0.95)
+        engine = FakeEngine(
+            [
+                [(owner_face, _unit(0))],
+                [(stranger_face, _unit(3))],
+            ]
+        )
+        cam = FakeCamera([self.frame, self.frame])
+        svc, lock, _, _ = self._make_service(engine=engine, camera=cam)
+
+        # Initially stale -> opens camera, verifies owner.
+        self.assertTrue(svc.needs_step_up())
+        ok, match = svc.verify_for_sensitive_tool("file_controller")
+        self.assertTrue(ok)
+        self.assertIsNotNone(match)
+        self.assertEqual(cam.reads, 1)
+        self.assertTrue(cam.released)
+
+        # Within 2-minute freshness window -> skips camera.
+        self.clock.advance(60.0)
+        self.assertFalse(svc.needs_step_up())
+        ok2, _ = svc.verify_for_sensitive_tool("file_controller")
+        self.assertTrue(ok2)
+        self.assertEqual(cam.reads, 1)
+
+        # Past 2-minute freshness window -> checks again and blocks stranger.
+        self.clock.advance(65.0)
+        self.assertTrue(svc.needs_step_up())
+        ok3, match3 = svc.verify_for_sensitive_tool("computer_settings")
+        self.assertFalse(ok3)
+        self.assertEqual(match3.person_id, "guest")
+        self.assertEqual(cam.reads, 2)
+        self.assertTrue(lock.held_by_me())
+
+    def test_scan_window_pauses_clears_preview_and_wakes_to_unlock(self) -> None:
+        self._enroll_owner()
+        owner_face = Face(box=(0, 0, 10, 10), score=0.95)
+        engine = FakeEngine(
+            [
+                [],
+                [(owner_face, _unit(0))],
+                [(owner_face, _unit(0))],
+            ]
+        )
+        cam = FakeCamera([self.frame, self.frame, self.frame])
+        svc, lock, _, _ = self._make_service(
+            engine=engine,
+            camera=cam,
+            scan_window_s=5.0,
+        )
+        svc.start(run_loop=False)
+
+        self.assertTrue(svc._scan_step())
+        self.assertEqual(cam.reads, 1)
+
+        self.clock.advance(5.1)
+        self.assertTrue(svc._scan_step())
+        self.assertTrue(cam.released)
+        self.assertTrue(svc.status()["scan_paused"])
+        self.assertEqual(lock.frames[-1], b"")
+        self.assertIn("Camera paused", lock.lines[-1][0])
+
+        # While paused, no camera reads occur.
+        self.assertTrue(svc._scan_step())
+        self.assertEqual(cam.reads, 1)
+
+        # Wake resumes scanning and unlocks after 2 owner frames.
+        svc.wake_scan()
+        self.assertFalse(svc.status()["scan_paused"])
+        self.assertTrue(svc._scan_step())
+        self.clock.advance(0.2)
+        self.assertFalse(svc._scan_step())
+        self.assertFalse(lock.held_by_me())
+        self.assertEqual(lock.releases, 1)
+
 
 class PhoneRelayGuardTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -553,6 +855,7 @@ class PhoneRelayGuardTests(unittest.TestCase):
                 _phone_active=False,
                 _speaking_lock=threading.Lock(),
                 _is_speaking=False,
+                _identity_ctx=IdentityContext(),
                 ui=SimpleNamespace(muted=False),
                 out_queue=out_q,
             )
@@ -578,6 +881,122 @@ class PhoneRelayGuardTests(unittest.TestCase):
         locked_count, unlocked_count = asyncio.run(_run())
         self.assertEqual(locked_count, 0)
         self.assertEqual(unlocked_count, 1)
+
+
+class MultiPersonFaceLockTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.clock = FakeClock(1_700_000_000.0)
+        self.frame = np.zeros((16, 16, 3), dtype=np.uint8)
+        self.store = ProfileStore(self.root / "owner_face.json", "face", "sface_test", 128)
+        self.person_store = PersonStore(
+            self.root / "security_profiles.json",
+            face_model_id="sface_test",
+            face_dim=128,
+            voice_model_id="wespeaker_test",
+            voice_dim=8,
+            clock=self.clock,
+        )
+        self.identity_ctx = IdentityContext()
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _svc(self, engine, cam, lock=None):
+        from core.security.face_lock_service import FaceLockService, FaceLockSettings
+
+        l = lock or FakeLock(fallback=True)
+        return (
+            FaceLockService(
+                engine_factory=lambda: engine,
+                store=self.store,
+                lock=l,
+                clock=self.clock,
+                camera_factory=lambda: cam,
+                settings=FaceLockSettings(),
+                enroll_lock=FakeLock(fallback=False),
+                sleep=lambda _dt: None,
+                person_store=self.person_store,
+                identity_ctx=self.identity_ctx,
+            ),
+            l,
+        )
+
+    def test_multi_person_unlock_requires_same_person_two_consecutive_frames(self) -> None:
+        self.person_store.set_face("owner", [_unit(0)])
+        alex = self.person_store.upsert_person("Alex", Role.GUEST)
+        self.person_store.set_face(alex.person_id, [_unit(1)], name="Alex", role=Role.GUEST)
+        f = Face(box=(0, 0, 10, 10), score=0.95)
+        engine = FakeEngine([[(f, _unit(0))], [(f, _unit(1))], [(f, _unit(1))]])
+        cam = FakeCamera([self.frame] * 5)
+        svc, lock = self._svc(engine, cam)
+        lock.hold("FACE LOCK", "Locked")
+
+        self.assertTrue(svc._scan_step())   # owner (streak 1)
+        self.assertTrue(lock.held_by_me())
+        self.assertTrue(svc._scan_step())   # alex (resets streak to 1)
+        self.assertTrue(lock.held_by_me())
+        self.clock.advance(0.2)
+        self.assertFalse(svc._scan_step())  # alex (streak 2 -> unlocks)
+        self.assertFalse(lock.held_by_me())
+        self.assertEqual(self.identity_ctx.viewer().person_id, alex.person_id)
+        self.assertIn("Welcome back, Alex", lock.lines[-1][0])
+
+    def test_multi_person_prefers_owner_when_owner_and_guest_both_visible(self) -> None:
+        self.person_store.set_face("owner", [_unit(0)])
+        alex = self.person_store.upsert_person("Alex", Role.GUEST)
+        self.person_store.set_face(alex.person_id, [_unit(1)], name="Alex", role=Role.GUEST)
+        f1 = Face(box=(0, 0, 10, 10), score=0.95)
+        f2 = Face(box=(10, 0, 20, 10), score=0.95)
+        engine = FakeEngine([[(f1, _unit(1)), (f2, _unit(0))]])
+        svc, _ = self._svc(engine, FakeCamera([self.frame]))
+        obs, match = svc.classify_identity(self.frame)
+        self.assertEqual(obs, Observation.OWNER)
+        self.assertEqual(match.person_id, "owner")
+
+    def test_empty_frame_does_not_escalate_guest_to_owner(self) -> None:
+        self.person_store.set_face("owner", [_unit(0)])
+        alex = self.person_store.upsert_person("Alex", Role.GUEST)
+        self.person_store.set_face(alex.person_id, [_unit(1)], name="Alex", role=Role.GUEST)
+        self.identity_ctx.set_viewer(IdentityMatch(alex.person_id, "Alex", Role.GUEST, 0.9))
+        engine = FakeEngine([[]])
+        svc, _ = self._svc(engine, FakeCamera([self.frame]))
+        svc._watch_step()
+        self.assertEqual(self.identity_ctx.viewer().person_id, alex.person_id)
+
+    def test_stranger_frame_downgrades_viewer_to_anonymous_guest(self) -> None:
+        self.person_store.set_face("owner", [_unit(0)])
+        self.identity_ctx.set_viewer(OWNER_DEFAULT)
+        f = Face(box=(0, 0, 10, 10), score=0.95)
+        engine = FakeEngine([[(f, _unit(3))]])
+        svc, _ = self._svc(engine, FakeCamera([self.frame]))
+        svc._watch_step()
+        self.assertEqual(self.identity_ctx.viewer(), ANONYMOUS_GUEST)
+
+    def test_enroll_person_requires_owner_face_first(self) -> None:
+        svc, _ = self._svc(FakeEngine([]), FakeCamera([self.frame]))
+        ok, msg = svc.enroll_person("alex", "Alex", Role.GUEST)
+        self.assertFalse(ok)
+        self.assertIn("owner", msg.lower())
+
+    def test_enroll_person_saves_guest_face_with_expiry(self) -> None:
+        self.person_store.set_face("owner", [_unit(0)])
+        f = Face(box=(0, 0, 10, 10), score=0.95)
+        engine = FakeEngine([[(f, _unit(2))]] * 6)
+        cam = FakeCamera([self.frame] * 10)
+        svc, _ = self._svc(engine, cam)
+        exp = self.clock.now() + 86400.0
+        def _advance(_dt: float) -> None:
+            self.clock.advance(0.7)
+        svc._sleep = _advance
+        ok, msg = svc.enroll_person("alex", "Alex", Role.GUEST, expires_at=exp, notes="Friend")
+        self.assertTrue(ok, msg)
+        rec = self.person_store.get("alex")
+        self.assertIsNotNone(rec)
+        self.assertIsNotNone(rec.face)
+        self.assertEqual(rec.expires_at, exp)
+        self.assertEqual(rec.notes, "Friend")
 
 
 if __name__ == "__main__":
