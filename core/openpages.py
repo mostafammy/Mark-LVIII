@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import ctypes
 import re
+import subprocess
 import sys
 import time
 
@@ -46,12 +47,67 @@ def _visible_windows() -> list[int]:
     return out
 
 
+_DARWIN_FRONTMOST_APP_SCRIPT = (
+    'tell application "System Events" to get name of first application process whose frontmost is true'
+)
+_DARWIN_BROWSER_SCRIPTS: dict[str, str] = {
+    "Safari": 'tell application "Safari" to get URL of front document',
+    **{
+        name: f'tell application "{name}" to get URL of active tab of front window'
+        for name in (
+            "Google Chrome",
+            "Arc",
+            "Brave Browser",
+            "Microsoft Edge",
+            "Chromium",
+            "Vivaldi",
+            "Opera",
+        )
+    },
+}
+
+
+def _run_osascript(script: str, timeout: float) -> str:
+    """Run a static AppleScript via osascript and return trimmed stdout, or ""."""
+    try:
+        proc = subprocess.run(
+            ["osascript", "-e", script],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    if proc.returncode != 0:
+        return ""
+    return (proc.stdout or "").strip()
+
+
+def _darwin_front_address(budget_s: float = 2.0) -> str:
+    """Read the active tab URL of the front-most macOS browser via AppleScript."""
+    timeout = min(float(budget_s), 2.0)
+    if timeout <= 0:
+        return ""
+    app_name = _run_osascript(_DARWIN_FRONTMOST_APP_SCRIPT, timeout=timeout)
+    script = _DARWIN_BROWSER_SCRIPTS.get(app_name)
+    if not script:
+        return ""
+    return as_address(_run_osascript(script, timeout=timeout))
+
+
 def open_addresses(limit: int = 1, budget_s: float = 2.5, may_copy: bool = False) -> list[str]:
     """[the web address open in the front-most browser window], or [].
     `may_copy` must be True: the address is copied with the browser's own
-    keys, so only when the user asked about something on the screen - never
-    in the background. `limit` and `budget_s` are kept for callers."""
-    if sys.platform != "win32" or not may_copy:
+    keys on Windows or read via AppleScript on macOS, so only when the user
+    asked about something on the screen - never in the background. `limit`
+    and `budget_s` are kept for callers."""
+    if not may_copy:
+        return []
+    if sys.platform == "darwin":
+        found = _darwin_front_address(budget_s=budget_s)
+        return [found] if found else []
+    if sys.platform != "win32":
         return []
     found = copy_front_address()
     return [found] if found else []
@@ -156,8 +212,11 @@ def _clipboard_restore(saved) -> None:
 
 def copy_front_address() -> str:
     """The address in the front-most browser window, copied from its address
-    bar. "" when there is no browser window, it could not be brought to the
-    front, or what was copied is not a web address."""
+    bar on Windows or read via AppleScript on macOS. "" when there is no
+    browser window, it could not be brought to the front, or what was read
+    is not a web address."""
+    if sys.platform == "darwin":
+        return _darwin_front_address()
     if sys.platform != "win32":
         return ""
     user32 = ctypes.windll.user32
