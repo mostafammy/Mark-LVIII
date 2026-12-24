@@ -33,10 +33,30 @@ function run(argv) {
             matches.push(p);
         }
     }
-    try { collect(Contacts.people.whose({name: {_contains: query}})()); } catch (e) {}
-    try { collect(Contacts.people.whose({firstName: {_contains: query}})()); } catch (e) {}
-    try { collect(Contacts.people.whose({lastName: {_contains: query}})()); } catch (e) {}
-    try { collect(Contacts.people.whose({nickname: {_contains: query}})()); } catch (e) {}
+    function isAuthError(err) {
+        if (!err) return false;
+        if (err.errorNumber === -1743) return true;
+        const msg = String(err.message || err);
+        return /not authorized|-1743|authorization/i.test(msg);
+    }
+    const specs = [
+        {name: {_contains: query}},
+        {firstName: {_contains: query}},
+        {lastName: {_contains: query}},
+        {nickname: {_contains: query}}
+    ];
+    let anySucceeded = false;
+    let firstError = null;
+    for (let i = 0; i < specs.length; i++) {
+        try {
+            collect(Contacts.people.whose(specs[i])());
+            anySucceeded = true;
+        } catch (e) {
+            if (isAuthError(e)) throw e;
+            if (!firstError) firstError = e;
+        }
+    }
+    if (!anySucceeded && firstError) throw firstError;
     const out = [];
     for (let i = 0; i < matches.length; i++) {
         const p = matches[i];
@@ -259,6 +279,10 @@ def _resolve_alias(
             contact = _alias_to_contact(key, entry, default_cc)
             if _supports_channel(contact, channel):
                 return ResolveResult(status="exact", contact=contact, candidates=(contact,))
+            return ResolveResult(
+                status="not_found",
+                detail=f"Alias '{key}' ({contact.name}) cannot be used for {channel}.",
+            )
     return None
 
 

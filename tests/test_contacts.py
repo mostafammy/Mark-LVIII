@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from core.contacts import Contact, ResolveResult, normalize_phone, resolve
+from core.contacts import _JXA_FIND_CONTACTS, Contact, ResolveResult, normalize_phone, resolve
 
 
 class ContactsTests(unittest.TestCase):
@@ -220,6 +220,30 @@ class ContactsTests(unittest.TestCase):
 
         self.assertEqual(res.status, "error")
         self.assertIn("timed out", res.detail.lower())
+
+    def test_resolve_alias_channel_mismatch_does_not_fall_through_to_contacts(self) -> None:
+        cfg = {
+            "aliases": {
+                "mom": {"name": "Jane Doe", "email": "jane@example.com"},
+            },
+        }
+        with patch("core.contacts.sys.platform", "darwin"), \
+             patch("core.contacts.get_plugin_config", return_value=cfg), \
+             patch("core.contacts.subprocess.run") as run_mock:
+            res = resolve("mom", channel="whatsapp")
+
+        run_mock.assert_not_called()
+        self.assertEqual(res.status, "not_found")
+        self.assertIsNone(res.contact)
+        self.assertIn("mom", res.detail.lower())
+        self.assertIn("whatsapp", res.detail.lower())
+
+    def test_jxa_script_rethrows_auth_and_all_failed_queries(self) -> None:
+        self.assertNotIn("whose(specs[i])()); } catch (e) {}", _JXA_FIND_CONTACTS)
+        self.assertIn("-1743", _JXA_FIND_CONTACTS)
+        self.assertIn("not authorized", _JXA_FIND_CONTACTS.lower())
+        self.assertIn("if (isAuthError(e)) throw e;", _JXA_FIND_CONTACTS)
+        self.assertIn("if (!anySucceeded && firstError) throw firstError;", _JXA_FIND_CONTACTS)
 
 
 if __name__ == "__main__":
