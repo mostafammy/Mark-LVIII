@@ -1,4 +1,5 @@
 import platform
+import re
 import subprocess
 import sys
 import threading
@@ -325,36 +326,35 @@ def _send_messenger(receiver: str, message: str) -> str:
         "was never read back, so it is NOT known to have been sent",
         platform="Messenger", to=receiver)
 
-_PLATFORM_MAP = [
-    ({"imessage", "messages", "sms", "text"}, _send_imessage),
-    ({"whatsapp", "wp", "wapp"},              _send_whatsapp),
-    ({"telegram", "tg"},                      _send_telegram),
-    ({"instagram", "ig", "insta"},            _send_instagram),
-    ({"signal"},                               _send_signal),
-    ({"discord"},                              _send_discord),
-    ({"messenger", "facebook", "fb"},         _send_messenger),
-]
+# Single ordered table shared by _normalize_platform and _resolve_platform so
+# Contacts lookup, confirmation banner, and dispatch always agree. Specific
+# platforms precede generic aliases ("sms", "messages", "text"), and word-token
+# matching keeps short aliases ("ig") from matching inside other names ("signal").
+_PLATFORM_TABLE = (
+    ("imessage",  ("imessage",),                     _send_imessage),
+    ("whatsapp",  ("whatsapp", "wp", "wapp"),        _send_whatsapp),
+    ("telegram",  ("telegram", "tg"),                _send_telegram),
+    ("signal",    ("signal",),                       _send_signal),
+    ("instagram", ("instagram", "ig", "insta"),      _send_instagram),
+    ("discord",   ("discord",),                      _send_discord),
+    ("messenger", ("messenger", "facebook", "fb"),   _send_messenger),
+    ("sms",       ("sms",),                          _send_imessage),
+    ("imessage",  ("messages", "text"),              _send_imessage),
+)
+
+
+def _match_platform(platform_str: str):
+    key = platform_str.lower().strip()
+    tokens = set(re.findall(r"[a-z0-9]+", key))
+    for canonical, keywords, handler in _PLATFORM_TABLE:
+        if any(k in tokens for k in keywords):
+            return canonical, handler
+    return key, None
 
 
 def _normalize_platform(platform_str: str) -> str:
-    key = platform_str.lower().strip()
-    if "sms" in key:
-        return "sms"
-    if any(k in key for k in ("imessage", "messages", "text")):
-        return "imessage"
-    if any(k in key for k in ("whatsapp", "wp", "wapp")):
-        return "whatsapp"
-    if any(k in key for k in ("telegram", "tg")):
-        return "telegram"
-    if "signal" in key:
-        return "signal"
-    if any(k in key for k in ("instagram", "ig", "insta")):
-        return "instagram"
-    if "discord" in key:
-        return "discord"
-    if any(k in key for k in ("messenger", "facebook", "fb")):
-        return "messenger"
-    return key
+    canonical, _ = _match_platform(platform_str)
+    return canonical
 
 
 def _format_candidate_names(candidates) -> str:
@@ -415,10 +415,9 @@ def _is_trusted_contact(target: str) -> bool:
 
 
 def _resolve_platform(platform_str: str):
-    key = platform_str.lower().strip()
-    for keywords, handler in _PLATFORM_MAP:
-        if any(k in key for k in keywords):
-            return handler
+    _, handler = _match_platform(platform_str)
+    if handler is not None:
+        return handler
     return lambda r, m: _desktop_send(platform_str.strip().title(), r, m)
 
 

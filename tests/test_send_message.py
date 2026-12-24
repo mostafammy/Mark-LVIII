@@ -279,6 +279,56 @@ class SendMessageTests(unittest.TestCase):
         self.assertIn("CONFIRMATION_PENDING", res)
         confirm_mock.assert_called_once()
 
+    def test_signal_routes_to_signal_not_instagram(self) -> None:
+        self.assertEqual(sm._normalize_platform("Signal"), "signal")
+        self.assertIs(sm._resolve_platform("Signal"), sm._send_signal)
+
+        shown: list[tuple[str, str]] = []
+        sent_event = threading.Event()
+        confirm.bind(lambda title, detail: shown.append((title, detail)), lambda: None)
+        missing = ResolveResult(status="not_found", detail="No contacts matched")
+
+        with patch.object(sm, "_get_os", return_value="mac"), \
+             patch("core.contacts.resolve", return_value=missing) as resolve_mock, \
+             patch("memory.config_manager.get_plugin_config", return_value={}), \
+             patch.object(
+                 sm,
+                 "_desktop_send",
+                 side_effect=lambda *a: (sent_event.set(), "status=unverified action=send_message platform=Signal")[1],
+             ) as desktop_mock, \
+             patch.object(sm, "_open_browser_url") as browser_mock:
+            res = sm.send_message(
+                {"receiver": "Alice", "message_text": "Hey", "platform": "Signal"},
+                player=_FakePlayer(),
+            )
+            self.assertIn("CONFIRMATION_PENDING", res)
+            self.assertEqual(shown[0][0], "Send Signal to Alice")
+            confirm.resolve(True)
+            self.assertTrue(sent_event.wait(timeout=2.0))
+
+        resolve_mock.assert_called_once_with("Alice", channel="signal")
+        desktop_mock.assert_called_once_with("Signal", "Alice", "Hey")
+        browser_mock.assert_not_called()
+
+    def test_composite_platform_names_route_to_specific_platform(self) -> None:
+        cases = [
+            ("WhatsApp text", "whatsapp", sm._send_whatsapp),
+            ("Telegram text", "telegram", sm._send_telegram),
+            ("Facebook Messages", "messenger", sm._send_messenger),
+            ("Signal text", "signal", sm._send_signal),
+            ("Instagram DM", "instagram", sm._send_instagram),
+            ("IG", "instagram", sm._send_instagram),
+            ("Discord", "discord", sm._send_discord),
+            ("iMessage", "imessage", sm._send_imessage),
+            ("Apple Messages", "imessage", sm._send_imessage),
+            ("SMS", "sms", sm._send_imessage),
+            ("text", "imessage", sm._send_imessage),
+        ]
+        for raw, want_canonical, want_handler in cases:
+            with self.subTest(platform=raw):
+                self.assertEqual(sm._normalize_platform(raw), want_canonical)
+                self.assertIs(sm._resolve_platform(raw), want_handler)
+
 
 if __name__ == "__main__":
     unittest.main()
