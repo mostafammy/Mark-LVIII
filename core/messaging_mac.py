@@ -31,6 +31,7 @@ _ACTION = "send_message"
 _OSASCRIPT_TIMEOUT_S = 15.0
 _OPEN_TIMEOUT_S = 10.0
 _WAIT_STABLE_TIMEOUT_S = 5.0
+_TELETHON_TIMEOUT_S = 20.0
 _POST_SEND_SLEEP_S = 0.15
 _POST_SEND_RETRIES = 3
 
@@ -82,23 +83,34 @@ def _fold_tokens(text: str) -> set[str]:
     }
 
 
-def _header_candidates(view: screenview.View, app_key: str) -> list[str]:
-    """Extract text from the window title and top header controls only.
+def _normalize_message(text: str) -> str:
+    return " ".join(str(text or "").split())
 
-    Sidebar chat previews and bottom composers (ROLE_EDIT) are excluded so a
-    contact name appearing elsewhere on screen can never spoof the active chat.
+
+def _header_candidates(view: screenview.View, app_key: str) -> list[str]:
+    """Extract text from the window title and top chat-pane header controls only.
+
+    Sidebar chat previews (both list items and flattened left-pane labels) and
+    composers (ROLE_EDIT) are excluded so a contact name appearing elsewhere on
+    screen can never spoof the active chat.
     """
     candidates: list[str] = []
     if view.title and fold(view.title) != app_key:
         candidates.append(view.title)
 
-    _wl, wt, _ww, wh = view.window_rect
-    if wh <= 0:
-        _bl, wt, _bw, wh = view.bounds
+    wl, wt, ww, wh = view.window_rect
+    if ww <= 0 or wh <= 0:
+        bl, bt, bw, bh = view.bounds
+        if ww <= 0:
+            wl, ww = bl, bw
+        if wh <= 0:
+            wt, wh = bt, bh
     if wh > 0:
-        top_limit = wt + max(140, int(wh * 0.25))
+        top_limit = wt + max(90, min(140, int(wh * 0.14)))
     else:
-        top_limit = 180
+        top_limit = 140
+    # Exclude the left chat-list sidebar on wide split-pane windows.
+    sidebar_right = wl + int(ww * 0.28) if ww >= 600 else None
 
     for el in view.elements:
         if el.protected or el.role in (
@@ -108,6 +120,8 @@ def _header_candidates(view: screenview.View, app_key: str) -> list[str]:
         ):
             continue
         if el.top > top_limit:
+            continue
+        if sidebar_right is not None and el.left < sidebar_right:
             continue
         if el.name:
             candidates.append(el.name)
@@ -277,6 +291,7 @@ def _verify_and_send_in_app(
             to=target_label,
         )
 
+    expected_text = _normalize_message(message)
     if not before.strip():
         if not type_if_empty:
             return outcome.unverified(
@@ -303,6 +318,22 @@ def _verify_and_send_in_app(
                 platform=platform,
                 to=target_label,
             )
+        if _normalize_message(draft) != expected_text:
+            return outcome.unverified(
+                _ACTION,
+                f"Typed the message in {platform}, but the composer contents did not match "
+                f"the requested message, so Return was not pressed.",
+                platform=platform,
+                to=target_label,
+            )
+    elif _normalize_message(before) != expected_text:
+        return outcome.unverified(
+            _ACTION,
+            f"The composer contents in {platform} did not match the requested message, "
+            f"so Return was not pressed.",
+            platform=platform,
+            to=target_label,
+        )
 
     pressed = screenact.press("return")
     if not pressed.ok:
@@ -451,15 +482,32 @@ def _send_telegram_telethon(
             if sent is None:
                 raise RuntimeError("Telethon returned no sent message confirmation")
         finally:
-            await client.disconnect()
+            try:
+                await asyncio.wait_for(client.disconnect(), timeout=2.0)
+            except Exception:
+                pass
 
     loop = asyncio.new_event_loop()
     try:
-        loop.run_until_complete(_send_async())
+        loop.run_until_complete(
+            asyncio.wait_for(_send_async(), timeout=_TELETHON_TIMEOUT_S)
+        )
+    except asyncio.TimeoutError:
+        return outcome.failed(
+            _ACTION,
+            f"Telegram request timed out after {_TELETHON_TIMEOUT_S:g} seconds.",
+            platform="Telegram",
+            to=target,
+        )
     except Exception as exc:
         reason = _sanitize_error(exc, secrets=(api_hash, session_string)) or type(exc).__name__
         return outcome.failed(_ACTION, reason, platform="Telegram", to=target)
     finally:
+        pending = [t for t in asyncio.all_tasks(loop) if not t.done()]
+        for task in pending:
+            task.cancel()
+        if pending:
+            loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
         loop.close()
 
     return outcome.done(_ACTION, platform="Telegram", to=target, via="telethon", verified=True)

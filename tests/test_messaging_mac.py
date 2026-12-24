@@ -1,6 +1,7 @@
 """Unit tests for core.messaging_mac verified macOS messaging transports."""
 from __future__ import annotations
 
+import asyncio
 import subprocess
 import sys
 import types
@@ -206,6 +207,70 @@ class WhatsAppMacTests(unittest.TestCase):
         self.assertTrue(result.startswith("status=done action=send_message"))
         self.assertIn("verified=true", result)
 
+    def test_whatsapp_mac_refuses_send_when_composer_has_different_draft(self) -> None:
+        open_proc = subprocess.CompletedProcess(
+            args=["open"], returncode=0, stdout="", stderr=""
+        )
+        view = _make_view(
+            app="WhatsApp",
+            elements=[Element(0, ROLE_TEXT, "Jane Doe", "", 420, 48, 180, 26)],
+        )
+
+        with patch("core.messaging_mac.sys.platform", "darwin"), \
+             patch("core.messaging_mac.subprocess.run", return_value=open_proc), \
+             patch("core.messaging_mac.screenview.wait_stable", return_value=view), \
+             patch("core.messaging_mac.screenview.focused_field_value", return_value="Unrelated draft"), \
+             patch("core.messaging_mac.screenact.press") as press_mock:
+            result = send_whatsapp_mac("+14155550199", "Jane Doe", "See you at 5!")
+
+        press_mock.assert_not_called()
+        self.assertTrue(result.startswith("status=unverified action=send_message"))
+        self.assertIn("did not match", result.lower())
+
+    def test_whatsapp_mac_ignores_top_sidebar_decoy_and_matches_chat_pane_header(self) -> None:
+        open_proc = subprocess.CompletedProcess(
+            args=["open"], returncode=0, stdout="", stderr=""
+        )
+        decoy_view = _make_view(
+            app="WhatsApp",
+            window_rect=(0, 0, 1200, 800),
+            elements=[
+                Element(0, ROLE_TEXT, "Bob Wrongperson", "", 420, 48, 220, 26),
+                # Flattened ROLE_TEXT decoys inside the left sidebar strip (x < 336).
+                Element(1, ROLE_TEXT, "Jane Doe", "", 20, 120, 200, 24),
+                Element(2, ROLE_TEXT, "Jane Doe", "", 20, 60, 200, 24),
+            ],
+        )
+        real_view = _make_view(
+            app="WhatsApp",
+            window_rect=(0, 0, 1200, 800),
+            elements=[
+                Element(0, ROLE_TEXT, "Bob Wrongperson", "", 20, 60, 200, 24),
+                Element(1, ROLE_TEXT, "Jane Doe", "", 420, 48, 180, 26),
+            ],
+        )
+
+        with patch("core.messaging_mac.sys.platform", "darwin"), \
+             patch("core.messaging_mac.subprocess.run", return_value=open_proc), \
+             patch("core.messaging_mac.screenview.wait_stable", return_value=decoy_view), \
+             patch("core.messaging_mac.screenact.press") as press_mock:
+            refused = send_whatsapp_mac("+14155550199", "Jane Doe", "Hello")
+
+        press_mock.assert_not_called()
+        self.assertTrue(refused.startswith("status=failed action=send_message"))
+
+        with patch("core.messaging_mac.sys.platform", "darwin"), \
+             patch("core.messaging_mac.subprocess.run", return_value=open_proc), \
+             patch("core.messaging_mac.screenview.wait_stable", return_value=real_view), \
+             patch("core.messaging_mac.screenview.focused_field_value", side_effect=["Hello", ""]), \
+             patch("core.messaging_mac.screenact.press", return_value=Act(ok=True, action="press")) as press_mock, \
+             patch("core.messaging_mac.time.sleep"):
+            sent = send_whatsapp_mac("+14155550199", "Jane Doe", "Hello")
+
+        press_mock.assert_called_once_with("return")
+        self.assertTrue(sent.startswith("status=done action=send_message"))
+        self.assertIn("verified=true", sent)
+
     def test_whatsapp_mac_returns_unverified_when_ax_degraded(self) -> None:
         open_proc = subprocess.CompletedProcess(
             args=["open"], returncode=0, stdout="", stderr=""
@@ -354,6 +419,60 @@ class TelegramMacTests(unittest.TestCase):
         self.assertTrue(result.startswith("status=failed action=send_message"))
         self.assertNotIn("super-secret-hash", result)
         self.assertNotIn("super-secret-session", result)
+
+    def test_telegram_mac_telethon_timeout_returns_failed_without_gui(self) -> None:
+        async def _hang(*_args, **_kwargs):
+            await asyncio.sleep(5.0)
+
+        client = MagicMock()
+        client.connect = AsyncMock()
+        client.is_user_authorized = AsyncMock(return_value=True)
+        client.send_message = AsyncMock(side_effect=_hang)
+        client.disconnect = AsyncMock()
+        telethon_mod, sessions_mod, _client_cls, _session_cls = self._fake_telethon_modules(client)
+
+        cfg = {
+            "api_id": 123456,
+            "api_hash": "super-secret-hash",
+            "session_string": "super-secret-session",
+        }
+
+        with patch.dict(
+            sys.modules,
+            {"telethon": telethon_mod, "telethon.sessions": sessions_mod},
+        ), patch("core.messaging_mac._TELETHON_TIMEOUT_S", 0.05), \
+             patch("core.messaging_mac.get_plugin_config", return_value=cfg), \
+             patch("core.messaging_mac.reveal", side_effect=lambda v, _n: v), \
+             patch("core.messaging_mac.subprocess.run") as run_mock:
+            result = send_telegram_mac("@alice_tg", "Hello Alice")
+
+        run_mock.assert_not_called()
+        client.disconnect.assert_awaited_once()
+        self.assertTrue(result.startswith("status=failed action=send_message"))
+        self.assertIn("timed out", result.lower())
+
+    def test_telegram_mac_fallback_refuses_send_when_typed_draft_mismatches(self) -> None:
+        open_proc = subprocess.CompletedProcess(
+            args=["open"], returncode=0, stdout="", stderr=""
+        )
+        view = _make_view(
+            app="Telegram",
+            elements=[Element(0, ROLE_TEXT, "alice_tg", "", 420, 48, 220, 26)],
+        )
+
+        with patch.dict(sys.modules, {"telethon": None, "telethon.sessions": None}), \
+             patch("core.messaging_mac.sys.platform", "darwin"), \
+             patch("core.messaging_mac.get_plugin_config", return_value={}), \
+             patch("core.messaging_mac.subprocess.run", return_value=open_proc), \
+             patch("core.messaging_mac.screenview.wait_stable", return_value=view), \
+             patch("core.messaging_mac.screenview.focused_field_value", side_effect=["", "Wrong text"]), \
+             patch("core.messaging_mac.screenact.type_text", return_value=Act(ok=True, action="type")), \
+             patch("core.messaging_mac.screenact.press") as press_mock:
+            result = send_telegram_mac("@alice_tg", "Hello!")
+
+        press_mock.assert_not_called()
+        self.assertTrue(result.startswith("status=unverified action=send_message"))
+        self.assertIn("did not match", result.lower())
 
     def test_telegram_mac_falls_back_to_deep_link_ax_when_telethon_missing(self) -> None:
         open_proc = subprocess.CompletedProcess(
