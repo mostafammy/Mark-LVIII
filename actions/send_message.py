@@ -1,12 +1,12 @@
-import json
+import platform
 import subprocess
 import sys
 import threading
 import time
-from pathlib import Path
 
-from core import outcome
+from core import confirm, contacts, messaging_mac, outcome
 from core.lazyimport import LazyModule, installed
+from memory import config_manager
 
 # Imported on first USE, not at launch — see core/lazyimport.py. PAUSE is 0.06
 # here rather than computer_control's 0.05, as it always was: typing into
@@ -23,19 +23,24 @@ def _configure_pyautogui(module) -> None:
 pyautogui = LazyModule("pyautogui", _configure_pyautogui)
 pyperclip = LazyModule("pyperclip")
 
-def _base_dir() -> Path:
-    if getattr(sys, "frozen", False):
-        return Path(sys.executable).parent
-    return Path(__file__).resolve().parent.parent
-
 def _get_os() -> str:
-    try:
-        cfg = json.loads(
-            (_base_dir() / "config" / "api_keys.json").read_text(encoding="utf-8")
-        )
-        return cfg.get("os_system", "windows").lower()
-    except Exception:
+    system = platform.system().lower()
+    if system == "darwin":
+        return "mac"
+    if system == "linux":
+        return "linux"
+    if system == "windows":
         return "windows"
+    return system or "unknown"
+
+
+def _no_pyautogui(platform_name: str, receiver: str) -> str:
+    return outcome.failed(
+        "send_message",
+        "PyAutoGUI is not installed, so the desktop cannot be driven - "
+        "run: pip install pyautogui",
+        to=receiver, platform=platform_name,
+    )
 
 
 def _require_pyautogui():
@@ -140,6 +145,8 @@ def _search_in_app(query: str) -> None:
     time.sleep(1.0)
 
 def _desktop_send(app_name: str, receiver: str, message: str) -> str:
+    if not _PYAUTOGUI:
+        return _no_pyautogui(app_name, receiver)
     if not _open_app(app_name):
         return outcome.failed(
             "send_message", f"{app_name} could not be opened, so nothing was "
@@ -177,7 +184,18 @@ def _desktop_send(app_name: str, receiver: str, message: str) -> str:
         platform=app_name, to=receiver,
     )
 
-def _send_whatsapp(receiver: str, message: str) -> str:
+def _send_imessage(receiver: str, message: str) -> str:
+    if _get_os() != "mac":
+        return outcome.failed(
+            "send_message",
+            "iMessage is only available on macOS.",
+            platform="iMessage",
+            to=receiver,
+        )
+    return messaging_mac.send_imessage(receiver, message)
+
+
+def _send_whatsapp(receiver: str, message: str, *, contact_name: str = "") -> str:
     """WhatsApp goes through the verified driver when there is one.
 
     _desktop_send below is a sequence of keystrokes with sleeps between them:
@@ -199,6 +217,10 @@ def _send_whatsapp(receiver: str, message: str) -> str:
     refused to send is how a message ends up typed into the wrong
     conversation, which is worse than not sending it.
     """
+    if _get_os() == "mac":
+        return messaging_mac.send_whatsapp_mac(
+            receiver, contact_name or receiver, message
+        )
     try:
         from plugins import _whatsapp_core as wa
     except Exception as e:
@@ -226,6 +248,8 @@ def _send_whatsapp(receiver: str, message: str) -> str:
                           platform="WhatsApp", to=receiver)
 
 def _send_telegram(receiver: str, message: str) -> str:
+    if _get_os() == "mac":
+        return messaging_mac.send_telegram_mac(receiver, message)
     return _desktop_send("Telegram", receiver, message)
 
 def _send_signal(receiver: str, message: str) -> str:
@@ -237,6 +261,8 @@ def _send_discord(receiver: str, message: str) -> str:
 
 
 def _send_instagram(receiver: str, message: str) -> str:
+    if not _PYAUTOGUI:
+        return _no_pyautogui("Instagram", receiver)
     _require_pyautogui()
 
     if not _open_browser_url("https://www.instagram.com/direct/new/"):
@@ -271,6 +297,8 @@ def _send_instagram(receiver: str, message: str) -> str:
 
 
 def _send_messenger(receiver: str, message: str) -> str:
+    if not _PYAUTOGUI:
+        return _no_pyautogui("Messenger", receiver)
     _require_pyautogui()
 
     if not _open_browser_url("https://www.messenger.com/"):
@@ -298,6 +326,7 @@ def _send_messenger(receiver: str, message: str) -> str:
         platform="Messenger", to=receiver)
 
 _PLATFORM_MAP = [
+    ({"imessage", "messages", "sms", "text"}, _send_imessage),
     ({"whatsapp", "wp", "wapp"},              _send_whatsapp),
     ({"telegram", "tg"},                      _send_telegram),
     ({"instagram", "ig", "insta"},            _send_instagram),
@@ -305,6 +334,84 @@ _PLATFORM_MAP = [
     ({"discord"},                              _send_discord),
     ({"messenger", "facebook", "fb"},         _send_messenger),
 ]
+
+
+def _normalize_platform(platform_str: str) -> str:
+    key = platform_str.lower().strip()
+    if "sms" in key:
+        return "sms"
+    if any(k in key for k in ("imessage", "messages", "text")):
+        return "imessage"
+    if any(k in key for k in ("whatsapp", "wp", "wapp")):
+        return "whatsapp"
+    if any(k in key for k in ("telegram", "tg")):
+        return "telegram"
+    if "signal" in key:
+        return "signal"
+    if any(k in key for k in ("instagram", "ig", "insta")):
+        return "instagram"
+    if "discord" in key:
+        return "discord"
+    if any(k in key for k in ("messenger", "facebook", "fb")):
+        return "messenger"
+    return key
+
+
+def _format_candidate_names(candidates) -> str:
+    counts: dict[str, int] = {}
+    for c in candidates:
+        counts[c.name] = counts.get(c.name, 0) + 1
+    labels: list[str] = []
+    for c in candidates:
+        if counts.get(c.name, 0) > 1:
+            hint = c.phones[0] if c.phones else (c.emails[0] if c.emails else c.telegram)
+            labels.append(f"{c.name} ({hint})" if hint else c.name)
+        else:
+            labels.append(c.name)
+    return ", ".join(labels)
+
+
+def _pick_contact_target(contact, normalized_platform: str, fallback: str) -> str:
+    if normalized_platform in {"whatsapp", "sms"}:
+        return contact.phones[0] if contact.phones else ""
+    if normalized_platform == "imessage":
+        if contact.phones:
+            return contact.phones[0]
+        return contact.emails[0] if contact.emails else ""
+    if normalized_platform == "telegram":
+        if contact.telegram:
+            return contact.telegram
+        return contact.phones[0] if contact.phones else fallback
+    return fallback
+
+
+def _is_trusted_contact(target: str) -> bool:
+    cleaned_target = (target or "").strip()
+    if not cleaned_target:
+        return False
+    try:
+        cfg = config_manager.get_plugin_config("messaging") or {}
+    except Exception:
+        return False
+    raw = cfg.get("trusted_contacts")
+    if not isinstance(raw, (list, tuple, set)):
+        return False
+
+    target_lower = cleaned_target.lower()
+    target_phone = contacts.normalize_phone(cleaned_target)
+    for entry in raw:
+        if not isinstance(entry, str):
+            continue
+        item = entry.strip()
+        if not item:
+            continue
+        if item.lower() == target_lower:
+            return True
+        if target_phone:
+            entry_phone = contacts.normalize_phone(item)
+            if entry_phone and entry_phone == target_phone:
+                return True
+    return False
 
 
 def _resolve_platform(platform_str: str):
@@ -324,55 +431,114 @@ def send_message(
     params       = parameters or {}
     receiver     = params.get("receiver", "").strip()
     message_text = params.get("message_text", "").strip()
-    platform     = params.get("platform", "whatsapp").strip()
+    platform     = params.get("platform", "whatsapp").strip() or "whatsapp"
 
     if not receiver:
         return outcome.failed("send_message", "no recipient was given")
     if not message_text:
         return outcome.failed("send_message", "no message text was given",
                               to=receiver)
-    if not _PYAUTOGUI:
-        return outcome.failed(
-            "send_message",
-            "PyAutoGUI is not installed, so the desktop cannot be driven - "
-            "run: pip install pyautogui",
-            to=receiver, platform=platform,
-        )
+
+    normalized_platform = _normalize_platform(platform)
+    display_name = receiver
+    target = receiver
+
+    if _get_os() == "mac":
+        res = contacts.resolve(receiver, channel=normalized_platform)
+        if res.status == "ambiguous":
+            names = _format_candidate_names(res.candidates)
+            return outcome.ask(
+                "send_message",
+                f"Multiple contacts match '{receiver}': {names}. Which one?",
+            )
+        if res.status == "error":
+            if normalized_platform in {"imessage", "sms", "whatsapp"}:
+                return outcome.failed(
+                    "send_message",
+                    res.detail or f"Could not look up '{receiver}' in Contacts.",
+                    platform=platform,
+                    to=receiver,
+                )
+        elif res.status == "not_found":
+            if normalized_platform in {"imessage", "sms", "whatsapp"}:
+                return outcome.ask(
+                    "send_message",
+                    f"I could not find a phone number or handle for '{receiver}' in "
+                    f"Contacts. What number or address should I use?",
+                )
+        elif res.status == "exact" and res.contact is not None:
+            display_name = res.contact.name or receiver
+            picked = _pick_contact_target(res.contact, normalized_platform, receiver)
+            if not picked and normalized_platform in {"imessage", "sms", "whatsapp"}:
+                return outcome.ask(
+                    "send_message",
+                    f"I could not find a phone number or handle for '{receiver}' in "
+                    f"Contacts. What number or address should I use?",
+                )
+            target = picked or receiver
 
     preview = message_text[:50] + ("…" if len(message_text) > 50 else "")
-    print(f"[SendMessage] 📨 {platform} → {receiver}: {preview}")
-    if player:
-        player.write_log(f"[msg] {platform} → {receiver}")   # the message itself IS the news
+    if _is_trusted_contact(target):
+        print(f"[SendMessage] 📨 {platform} → {display_name}: {preview}")
+        if player:
+            player.write_log(f"[msg] {platform} → {display_name}")
 
-    threading.Thread(
-        target=_send_and_report,
-        args=(player, platform, receiver, message_text),
-        daemon=True, name="send-message",
-    ).start()
+        threading.Thread(
+            target=_send_and_report,
+            args=(player, platform, target, message_text, display_name),
+            daemon=True, name="send-message",
+        ).start()
 
-    # Sending opens an application, searches for a person and types — several
-    # seconds during which the old code held the whole conversation still. The
-    # answer goes out now and the result follows, which is the shape
-    # whatsapp_call.py settled on for the same reason.
-    return outcome.started("send_message", platform=platform, to=receiver)
+        # Sending opens an application, searches for a person and types — several
+        # seconds during which the old code held the whole conversation still. The
+        # answer goes out now and the result follows, which is the shape
+        # whatsapp_call.py settled on for the same reason.
+        return outcome.started("send_message", platform=platform, to=display_name)
+
+    print(f"[SendMessage] awaiting confirmation: {platform} → {display_name}: {preview}")
+    title = f"Send {platform} to {display_name}"
+    detail = (
+        f"To: {display_name} ({target})\n"
+        f"Platform: {platform}\n"
+        f"Message: {message_text}"
+    )
+
+    def _run_confirmed() -> str:
+        if player:
+            player.write_log(f"[msg] {platform} → {display_name}")
+        return _execute_send(platform, target, message_text, display_name)
+
+    return confirm.request(
+        key="send_message",
+        title=title,
+        detail=detail,
+        run=_run_confirmed,
+        report=lambda result: _report_send_result(player, display_name, result),
+    )
 
 
-def _send_and_report(player, platform: str, receiver: str,
-                     message_text: str) -> None:
-    """Do the sending, then say what actually happened — including when it did
-    not happen, and including when nobody can tell.
+def _dispatch_send(platform: str, target: str, message_text: str,
+                   display_name: str = "") -> str:
+    handler = _resolve_platform(platform)
+    if handler is _send_whatsapp:
+        return _send_whatsapp(
+            target, message_text, contact_name=display_name or target
+        )
+    return handler(target, message_text)
 
-    Every path here reports. A tool that says `started` and then goes quiet on
-    failure has only moved the false success one step later, which is the whole
-    thing this rewrite exists to stop.
-    """
+
+def _execute_send(platform: str, target: str, message_text: str,
+                  display_name: str = "") -> str:
+    label = display_name or target
     try:
-        result = _resolve_platform(platform)(receiver, message_text)
+        return _dispatch_send(platform, target, message_text, label)
     except Exception as exc:
         print(f"[SendMessage] {type(exc).__name__}: {exc}")
-        result = outcome.failed("send_message", f"it failed: {exc}",
-                                to=receiver, platform=platform)
+        return outcome.failed("send_message", f"it failed: {exc}",
+                              to=label, platform=platform)
 
+
+def _report_send_result(player, receiver: str, result: str) -> None:
     # A prefix test on a fixed vocabulary, not a search for the word "sent".
     # The old check was `"sent" in text and "not sent" not in text`, which is
     # one careless rewording away from putting a tick next to a message that
@@ -406,20 +572,39 @@ def _send_and_report(player, platform: str, receiver: str,
             pass
 
 
+def _send_and_report(player, platform: str, receiver: str,
+                     message_text: str, display_name: str = "") -> None:
+    """Do the sending, then say what actually happened — including when it did
+    not happen, and including when nobody can tell.
+
+    Every path here reports. A tool that says `started` and then goes quiet on
+    failure has only moved the false success one step later, which is the whole
+    thing this rewrite exists to stop.
+    """
+    label = display_name or receiver
+    result = _execute_send(platform, receiver, message_text, label)
+    _report_send_result(player, label, result)
+
+
 # ── Tool declaration (auto-discovered by core/action_loader.py) ──────────────
 TOOL = {
     "name": "send_message",
     "description": (
-        "Sends a text message via WhatsApp, Telegram, or another messaging "
-        "platform. Write 'message_text' in the USER'S OWN LANGUAGE, exactly "
-        "what they asked to be said. "
-        "This tool answers immediately and sends in the background. On "
-        "status=started say only that you are sending it, never that it is "
-        "sent. The result follows separately: status=done means it was "
-        "confirmed delivered to the conversation, status=unverified means the "
-        "keystrokes went out and NOBODY can confirm it arrived - say exactly "
-        "that - and status=failed means it did not go. Never tell the user a "
-        "message was sent unless the result said status=done."
+        "Sends a text message via iMessage/SMS, WhatsApp, Telegram, or another "
+        "messaging platform. Write 'message_text' in the USER'S OWN LANGUAGE, "
+        "exactly what they asked to be said. "
+        "By default, outbound messages pause behind an on-screen confirmation "
+        "banner ([CONFIRMATION_PENDING]): tell the user in one short sentence "
+        "to confirm it on the HUD before anything is sent. For explicitly "
+        "configured trusted contacts, the tool answers status=started and "
+        "sends in the background — say only that you are sending it, never "
+        "that it is sent. On status=ask, put the disambiguation or missing-"
+        "contact question to the user and wait. When the send result follows: "
+        "status=done means it was confirmed delivered to the conversation, "
+        "status=unverified means the request went out and NOBODY can confirm "
+        "it arrived - say exactly that - and status=failed means it did not "
+        "go. Never tell the user a message was sent unless the result said "
+        "status=done."
     ),
     "tier": "core",
     "parameters": {
@@ -427,7 +612,7 @@ TOOL = {
         "properties": {
             "receiver": {
                 "type": "STRING",
-                "description": "Recipient contact name"
+                "description": "Recipient contact name, phone number, email, or @handle"
             },
             "message_text": {
                 "type": "STRING",
@@ -435,7 +620,7 @@ TOOL = {
             },
             "platform": {
                 "type": "STRING",
-                "description": "Platform: WhatsApp, Telegram, etc."
+                "description": "Platform: iMessage, SMS, WhatsApp, Telegram, etc."
             }
         },
         "required": [
