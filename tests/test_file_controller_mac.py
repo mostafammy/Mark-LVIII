@@ -123,6 +123,42 @@ class FileControllerMacTests(unittest.TestCase):
         self.assertTrue(out.startswith("Found 1 file(s):"))
         self.assertIn("notes_mac.txt", out)
 
+    def test_find_files_dotless_extension_spotlight_and_rglob(self) -> None:
+        pdf_file = self.tmp_path / "summary.pdf"
+        txt_file = self.tmp_path / "notes.txt"
+        pdf_file.write_text("pdf", encoding="utf-8")
+        txt_file.write_text("txt", encoding="utf-8")
+
+        completed = subprocess.CompletedProcess(
+            args=["/usr/bin/mdfind"],
+            returncode=0,
+            stdout=f"{pdf_file}\n{txt_file}\n",
+            stderr="",
+        )
+        with patch.object(fc, "_OS", "Darwin"), \
+             patch.object(fc, "_SAFE_ROOTS", [self.tmp_path]), \
+             patch("actions.file_controller.subprocess.run", return_value=completed):
+            spotlight_out = fc.find_files(extension="pdf", path=str(self.tmp_path))
+
+        self.assertTrue(spotlight_out.startswith("Found 1 file(s):"), spotlight_out)
+        self.assertIn("summary.pdf", spotlight_out)
+        self.assertNotIn("notes.txt", spotlight_out)
+
+        failed = subprocess.CompletedProcess(
+            args=["/usr/bin/mdfind"],
+            returncode=1,
+            stdout="",
+            stderr="mdfind failed",
+        )
+        with patch.object(fc, "_OS", "Darwin"), \
+             patch.object(fc, "_SAFE_ROOTS", [self.tmp_path]), \
+             patch("actions.file_controller.subprocess.run", return_value=failed):
+            rglob_out = fc.find_files(extension="pdf", path=str(self.tmp_path))
+
+        self.assertTrue(rglob_out.startswith("Found 1 file(s):"), rglob_out)
+        self.assertIn("summary.pdf", rglob_out)
+        self.assertNotIn("notes.txt", rglob_out)
+
     def test_mac_trash_undo_restores_file_when_tracked(self) -> None:
         home = self.tmp_path / "home"
         trash = home / ".Trash"

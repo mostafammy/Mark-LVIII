@@ -27,6 +27,22 @@ class ContactsTests(unittest.TestCase):
         self.assertEqual(normalize_phone("alice@example.com", "+1"), "")
         self.assertEqual(normalize_phone("(415) 555-0199"), "4155550199")
 
+    def test_normalize_phone_rejects_mid_string_plus_and_handles_prefixes(self) -> None:
+        self.assertEqual(normalize_phone("1+4155550199"), "")
+        self.assertEqual(normalize_phone("1+4155550199", default_country_code="+1"), "")
+        self.assertEqual(
+            normalize_phone("14155550199", default_country_code="+1"),
+            "+14155550199",
+        )
+        self.assertEqual(
+            normalize_phone("4155550199", default_country_code="+1"),
+            "+14155550199",
+        )
+        self.assertEqual(
+            normalize_phone("00442079460958", default_country_code="+1"),
+            "+442079460958",
+        )
+
     def test_resolve_direct_phone_and_email_passthrough(self) -> None:
         with patch("core.contacts.get_plugin_config", return_value={}), \
              patch("core.contacts.subprocess.run") as run_mock:

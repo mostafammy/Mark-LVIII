@@ -230,11 +230,12 @@ def _run_security(*args: str) -> subprocess.CompletedProcess[str]:
             [_SECURITY_BIN, *args],
             capture_output=True,
             text=True,
+            errors="replace",
             timeout=_KEYCHAIN_TIMEOUT,
             check=False,
         )
     except (OSError, subprocess.SubprocessError) as exc:
-        raise _NoService(f"macOS security CLI failed: {type(exc).__name__}") from exc
+        raise _NoService(f"macOS security CLI failed: {type(exc).__name__}") from None
 
 
 def _from_macos_keychain() -> bytes | None:

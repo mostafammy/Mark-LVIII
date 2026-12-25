@@ -217,7 +217,9 @@ def _needs_confirmation(shortcut_name: str, cfg: dict[str, Any]) -> bool:
 
     extra_keywords = {kw.lower() for kw in _split_csv_or_list(cfg.get("destructive_keywords"))}
     keywords = _DESTRUCTIVE_WORDS | extra_keywords
-    tokens = set(re.findall(r"[a-z0-9]+", shortcut_name.lower()))
+    normalized_name = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", shortcut_name)
+    normalized_name = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1 \2", normalized_name)
+    tokens = set(re.findall(r"[a-z0-9]+", normalized_name.lower()))
     return bool(tokens & keywords)
 
 

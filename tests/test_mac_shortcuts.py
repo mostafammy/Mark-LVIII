@@ -284,6 +284,28 @@ class MacShortcutsTests(unittest.TestCase):
             ],
         )
 
+    def test_camelcase_destructive_shortcut_names_require_confirm(self) -> None:
+        from plugins import mac_shortcuts
+
+        for shortcut_name in ("DeleteAll", "WipeCache", "ResetMac"):
+            with self.subTest(shortcut_name=shortcut_name):
+                with (
+                    patch("plugins.mac_shortcuts.sys.platform", "darwin"),
+                    patch("plugins.mac_shortcuts.get_plugin_config", return_value={}),
+                    patch(
+                        "plugins.mac_shortcuts.subprocess.run",
+                        return_value=_proc(0, f"{shortcut_name}\n"),
+                    ),
+                    patch(
+                        "plugins.mac_shortcuts.confirm.request",
+                        return_value="[CONFIRMATION_PENDING]",
+                    ) as mock_confirm,
+                ):
+                    res = mac_shortcuts.run({"action": "run", "shortcut_name": shortcut_name})
+
+                self.assertEqual(res, "[CONFIRMATION_PENDING]")
+                mock_confirm.assert_called_once()
+
     def test_plugin_config_allowlist_and_confirm_all(self) -> None:
         from plugins import mac_shortcuts
 

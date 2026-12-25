@@ -136,16 +136,21 @@ def normalize_phone(raw: str, default_country_code: str = "") -> str:
     s = raw.strip()
     if not s:
         return ""
-    if re.search(r"[A-Za-z@]", s) or not re.fullmatch(r"[\d\s().+-]+", s):
+    if re.search(r"[A-Za-z@]", s) or not re.fullmatch(r"^\+?[\d\s().-]+$", s):
         return ""
     has_plus = s.startswith("+")
     digits = re.sub(r"\D", "", s)
+    if not has_plus and digits.startswith("00"):
+        digits = digits[2:]
+        has_plus = True
     if len(digits) < 7:
         return ""
     if has_plus:
         return f"+{digits}"
     cc_digits = re.sub(r"\D", "", default_country_code or "")
     if cc_digits:
+        if digits.startswith(cc_digits) and len(digits) > len(cc_digits) + 8:
+            return f"+{digits}"
         return f"+{cc_digits}{digits}"
     return digits
 

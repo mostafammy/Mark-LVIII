@@ -654,7 +654,7 @@ def window_control(parameters: dict, player=None, **_ignored) -> str:
             return outcome.done("window_control", open=", ".join(
                 f"{_label(r)}{' (minimized)' if r.get('minimized') else ''}" for r in rows[:20]) or "nothing")
         if _OS == "Darwin":
-            return _mac_run(action, app, str(p.get("monitor") or ""))
+            return _mac_run(action, app, "" if p.get("monitor") is None else str(p.get("monitor")))
         if _OS == "Linux":
             if not (shutil.which("wmctrl") and shutil.which("xdotool")):
                 return outcome.failed("window_control", "this needs wmctrl and xdotool installed "

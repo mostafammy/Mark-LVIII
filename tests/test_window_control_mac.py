@@ -188,6 +188,27 @@ class WindowControlMacTests(unittest.TestCase):
         self.assertIn("status=failed", single_res)
         self.assertIn("only one monitor", single_res)
 
+    def test_mac_move_to_monitor_zero_integer_returns_failed(self) -> None:
+        fake_appkit = _make_fake_appkit([self.primary, self.secondary])
+        calls: list[list[str]] = []
+
+        def fake_run(cmd, **_kw):
+            calls.append(list(cmd))
+            if len(cmd[cmd.index("--") + 1:]) == 1:
+                return _cp(stdout="100,100,800,600")
+            raise AssertionError("set rect must not be called for invalid monitor=0")
+
+        with (
+            patch.object(wc, "_OS", "Darwin"),
+            patch.dict(sys.modules, {"AppKit": fake_appkit}),
+            patch.object(wc.subprocess, "run", side_effect=fake_run),
+        ):
+            res = wc.window_control({"action": "move_to_monitor", "app": "Notes", "monitor": 0})
+
+        self.assertIn("status=failed", res)
+        self.assertIn("no monitor '0'", res)
+        self.assertEqual(len(calls), 1)
+
     def test_mac_empty_app_resolves_frontmost_non_jarvis_app(self) -> None:
         fake_appkit = _make_fake_appkit([self.primary])
         calls: list[list[str]] = []

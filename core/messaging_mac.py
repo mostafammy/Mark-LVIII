@@ -360,7 +360,7 @@ def send_imessage(handle: str, message: str) -> str:
             _ACTION, "iMessage is only available on macOS.", platform="iMessage", to=target
         )
 
-    cmd = ["osascript", "-e", _IMESSAGE_SCRIPT, target, str(message)]
+    cmd = ["osascript", "-e", _IMESSAGE_SCRIPT, "--", target, str(message)]
     try:
         proc = subprocess.run(
             cmd,

@@ -58,7 +58,7 @@ class ImessageTests(unittest.TestCase):
 
         run_mock.assert_called_once()
         cmd = run_mock.call_args.args[0]
-        self.assertEqual(len(cmd), 5)
+        self.assertEqual(len(cmd), 6)
         self.assertEqual(cmd[:2], ["osascript", "-e"])
         script = cmd[2]
         self.assertIn("on run argv", script)
@@ -68,11 +68,29 @@ class ImessageTests(unittest.TestCase):
         self.assertNotIn(message, script)
         self.assertNotIn('\'"\n\\', script)
         self.assertNotIn("Hello!", script)
-        self.assertEqual(cmd[3:], [handle, message])
+        self.assertEqual(cmd[3:], ["--", handle, message])
         self.assertTrue(
             result.startswith("status=done action=send_message"),
             f"unexpected result: {result}",
         )
+
+    def test_imessage_dash_prefixed_target_uses_double_dash_separator(self) -> None:
+        handle = '-ereturn "EXEC"'
+        message = "hi"
+        proc = subprocess.CompletedProcess(
+            args=["osascript"], returncode=0, stdout="", stderr=""
+        )
+
+        with patch("core.messaging_mac.sys.platform", "darwin"), \
+             patch("core.messaging_mac.subprocess.run", return_value=proc) as run_mock:
+            result = send_imessage(handle, message)
+
+        cmd = run_mock.call_args.args[0]
+        self.assertEqual(cmd[:2], ["osascript", "-e"])
+        self.assertIn("on run argv", cmd[2])
+        self.assertNotIn(handle, cmd[2])
+        self.assertEqual(cmd[3:], ["--", handle, message])
+        self.assertTrue(result.startswith("status=done action=send_message"))
 
     def test_imessage_returns_failed_on_osascript_error(self) -> None:
         proc = subprocess.CompletedProcess(

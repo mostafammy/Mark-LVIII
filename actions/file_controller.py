@@ -526,6 +526,7 @@ def _mdfind_files(
     clauses: list[str] = []
     if name:
         clauses.append(f"kMDItemFSName == '*{_escape_spotlight(name)}*'cd")
+    ext = ""
     if extension:
         ext = extension if extension.startswith(".") else f".{extension}"
         clauses.append(f"kMDItemFSName == '*{_escape_spotlight(ext)}'cd")
@@ -559,7 +560,7 @@ def _mdfind_files(
                 continue
         except OSError:
             continue
-        if extension and candidate.suffix.lower() != extension.lower():
+        if ext and candidate.suffix.lower() != ext.lower():
             continue
         if name and name.lower() not in candidate.name.lower():
             continue
@@ -583,6 +584,9 @@ def find_files(name: str = "", extension: str = "",
             items = _mdfind_files(search_path, name, extension, max_results)
 
         if items is None:
+            ext = ""
+            if extension:
+                ext = extension if extension.startswith(".") else f".{extension}"
             items = []
             dir_count = 0
             max_dirs = 500  # performance + safety limit
@@ -594,7 +598,7 @@ def find_files(name: str = "", extension: str = "",
                     continue
                 if not item.is_file():
                     continue
-                if extension and item.suffix.lower() != extension.lower():
+                if ext and item.suffix.lower() != ext.lower():
                     continue
                 if name and name.lower() not in item.name.lower():
                     continue
