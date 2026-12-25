@@ -32,7 +32,10 @@ AFTER A RENAME
 """
 from __future__ import annotations
 
+import base64
+import binascii
 import os
+import subprocess
 import sys
 import threading
 from pathlib import Path
@@ -40,11 +43,15 @@ from pathlib import Path
 _PURPOSE = "settings-key"
 _KEY_BYTES = 32
 _UNLOCK_WAIT = 60.0          # seconds the desktop's unlock prompt may take
+_SECURITY_BIN = "/usr/bin/security"
+_KEYCHAIN_TIMEOUT = 15.0
+_KEYCHAIN_NOT_FOUND = 44
+_KEYCHAIN_DUPLICATE = 45
 
 _lock = threading.Lock()
 _done = False
 _key: bytes | None = None
-# Where the key came from, for the log and tests: "secret-service", "file", "".
+# Where the key came from, for the log and tests: "secret-service", "keychain", "file", "".
 source = ""
 
 
@@ -204,6 +211,61 @@ def _from_service() -> bytes | None:
             pass
 
 
+# ── macOS Keychain ───────────────────────────────────────────────────────────
+
+def _decode_keychain_secret(raw: str) -> bytes | None:
+    text = raw.strip()
+    if not text:
+        return None
+    try:
+        value = base64.b64decode(text, validate=True)
+    except (binascii.Error, ValueError):
+        return None
+    return value if len(value) == _KEY_BYTES else None
+
+
+def _run_security(*args: str) -> subprocess.CompletedProcess[str]:
+    try:
+        return subprocess.run(
+            [_SECURITY_BIN, *args],
+            capture_output=True,
+            text=True,
+            timeout=_KEYCHAIN_TIMEOUT,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise _NoService(f"macOS security CLI failed: {type(exc).__name__}") from exc
+
+
+def _from_macos_keychain() -> bytes | None:
+    """The key from the macOS Keychain (made there when it has none).
+    Raises _NoService when the Keychain cannot be used."""
+    for app_id in _ids():
+        res = _run_security("find-generic-password", "-s", app_id, "-a", _PURPOSE, "-w")
+        if res.returncode == 0:
+            value = _decode_keychain_secret(res.stdout)
+            if value is not None:
+                return value
+            continue
+        if res.returncode == _KEYCHAIN_NOT_FOUND:
+            continue
+        raise _NoService(f"macOS Keychain unavailable (exit {res.returncode})")
+
+    primary_id = _ids()[0]
+    value = os.urandom(_KEY_BYTES)
+    encoded = base64.b64encode(value).decode("ascii")
+    add_res = _run_security("add-generic-password", "-s", primary_id, "-a", _PURPOSE, "-w", encoded)
+    if add_res.returncode == 0:
+        return value
+    if add_res.returncode == _KEYCHAIN_DUPLICATE:
+        reread = _run_security("find-generic-password", "-s", primary_id, "-a", _PURPOSE, "-w")
+        if reread.returncode == 0:
+            existing = _decode_keychain_secret(reread.stdout)
+            if existing is not None:
+                return existing
+    raise _NoService(f"macOS Keychain store failed (exit {add_res.returncode})")
+
+
 # ── the one entry point ──────────────────────────────────────────────────────
 
 def key() -> bytes | None:
@@ -217,7 +279,10 @@ def key() -> bytes | None:
         value, where = _read_file(), "file"
         if value is None:
             try:
-                value, where = _from_service(), "secret-service"
+                if sys.platform == "darwin":
+                    value, where = _from_macos_keychain(), "keychain"
+                else:
+                    value, where = _from_service(), "secret-service"
             except _NoService:
                 value, where = _make_file(), "file"
             except Exception:
