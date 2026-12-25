@@ -98,10 +98,17 @@ except Exception:
 if not notified:
     try:
         import subprocess
-        script = 'display notification "{{}}" with title "J.A.R.V.I.S Reminder"'.format(
-            message.replace('"', '')
+        jxa = (
+            'function run(argv) {{ '
+            'const app = Application.currentApplication(); '
+            'app.includeStandardAdditions = true; '
+            'app.displayNotification(argv[0], {{withTitle: "J.A.R.V.I.S Reminder"}}); '
+            '}}'
         )
-        subprocess.run(["osascript", "-e", script], check=False)
+        subprocess.run(
+            ["osascript", "-l", "JavaScript", "-e", jxa, "--", message],
+            check=False,
+        )
     except Exception:
         pass
 """
@@ -199,6 +206,96 @@ def _schedule_windows(target_dt: datetime, task_name: str,
     return task_name
 
 
+_JXA_TIMEOUT_S = 10.0
+
+_JXA_ADD_REMINDER = """
+function run(argv) {
+    const title = (argv && argv.length > 0 ? String(argv[0]) : "").trim() || "Reminder";
+    const iso = argv && argv.length > 1 ? String(argv[1]) : "";
+    const due = new Date(iso);
+    if (Number.isNaN(due.getTime())) {
+        throw new Error("Invalid reminder date");
+    }
+    const Reminders = Application("Reminders");
+    let targetList = null;
+    try { targetList = Reminders.defaultList(); } catch (e) {}
+    if (!targetList) {
+        const lists = Reminders.lists();
+        if (lists && lists.length > 0) targetList = lists[0];
+    }
+    if (!targetList) {
+        throw new Error("No Reminders list available");
+    }
+    const item = Reminders.Reminder({
+        name: title,
+        dueDate: due,
+        remindMeDate: due
+    });
+    targetList.reminders.push(item);
+    return item.id() || "ok";
+}
+""".strip()
+
+
+def _schedule_apple_reminders(target_dt: datetime, message: str) -> bool:
+    cmd = [
+        "osascript",
+        "-l",
+        "JavaScript",
+        "-e",
+        _JXA_ADD_REMINDER,
+        "--",
+        message,
+        target_dt.isoformat(),
+    ]
+    try:
+        result = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=_JXA_TIMEOUT_S,
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        print(f"[Reminder] ⚠️ Apple Reminders failed: {exc}")
+        return False
+
+    if result.returncode != 0:
+        err = (result.stderr or result.stdout or "").strip()
+        print(f"[Reminder] ⚠️ Apple Reminders unavailable ({err}); falling back to launchd.")
+        return False
+
+    return True
+
+
+def _inject_mac_plist_cleanup(script_path: Path, plist_path: Path) -> None:
+    plist_literal = json.dumps(str(plist_path))
+    cleanup_block = f"""# Unload LaunchAgent and remove plist after firing
+try:
+    import pathlib as _pathlib, signal as _sig, subprocess as _sp
+    try:
+        _sig.signal(_sig.SIGTERM, _sig.SIG_IGN)
+    except Exception:
+        pass
+    _plist = _pathlib.Path({plist_literal})
+    _sp.run(["launchctl", "unload", str(_plist)], capture_output=True, check=False)
+    _plist.unlink(missing_ok=True)
+except Exception:
+    pass
+"""
+    existing = script_path.read_text(encoding="utf-8") if script_path.exists() else ""
+    if str(plist_path) in existing:
+        return
+    marker = "# Self-delete after firing"
+    if marker in existing:
+        updated = existing.replace(marker, f"{cleanup_block}\n{marker}", 1)
+    else:
+        sep = "" if (not existing or existing.endswith("\n")) else "\n"
+        updated = f"{existing}{sep}{cleanup_block}"
+    script_path.write_text(updated, encoding="utf-8")
+
+
 def _schedule_mac(target_dt: datetime, task_name: str,
                   script_path: Path) -> str:
     agents_dir = Path.home() / "Library" / "LaunchAgents"
@@ -220,7 +317,6 @@ def _schedule_mac(target_dt: datetime, task_name: str,
   </array>
   <key>StartCalendarInterval</key>
   <dict>
-    <key>Year</key>   <integer>{target_dt.year}</integer>
     <key>Month</key>  <integer>{target_dt.month}</integer>
     <key>Day</key>    <integer>{target_dt.day}</integer>
     <key>Hour</key>   <integer>{target_dt.hour}</integer>
@@ -234,6 +330,7 @@ def _schedule_mac(target_dt: datetime, task_name: str,
 """
     plist_path.write_text(plist_content, encoding="utf-8")
     plist_path.chmod(0o644)
+    _inject_mac_plist_cleanup(script_path, plist_path)
 
     result = subprocess.run(
         ["launchctl", "load", str(plist_path)],
@@ -317,6 +414,12 @@ def reminder(
     # The assistant also says it aloud at that moment when it is running — a
     # routine (core/routines), independent of the system notification below.
     phone += _add_spoken_routine(message, target_dt)
+
+    if os_name == "mac" and _schedule_apple_reminders(target_dt, message):
+        if player:
+            player.write_log(f"[Reminder] ✅ Apple Reminders: {date_str} {time_str} — {safe_msg[:40]}")
+        friendly_time = target_dt.strftime("%B %d at %I:%M %p")
+        return f"Reminder set in Apple Reminders for {friendly_time} (syncs to your Apple devices).{phone}"
 
     try:
         script_path = _write_notify_script(task_name, safe_msg, os_name)
