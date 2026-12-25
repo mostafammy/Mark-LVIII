@@ -33,7 +33,7 @@ GUEST_TOOL_PRESETS: dict[str, frozenset[str]] = {
     "productivity": frozenset({"reminder", "open_app", "window_control", "code_helper"}),
     "vision": frozenset({"screen_process", "close_camera"}),
     "communication": frozenset({"send_message"}),
-    "workspace": frozenset({"mac_shortcuts", "apple_workspace"}),
+    "workspace": frozenset({"mac_shortcuts", "apple_workspace", "context_assist"}),
 }
 
 
