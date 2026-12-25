@@ -139,7 +139,20 @@ def _parse_timeout(cfg: dict[str, Any]) -> float:
     return max(_MIN_TIMEOUT_S, min(_MAX_TIMEOUT_S, val))
 
 
-def _list_shortcuts() -> tuple[list[str] | None, str]:
+def _combine_process_output(stderr: str | None, stdout: str | None) -> str:
+    parts = [p for p in ((stderr or "").strip(), (stdout or "").strip()) if p]
+    return "\n".join(parts)
+
+
+def _failed_with_untrusted(action: str, summary: str, raw_output: str, **facts: Any) -> str:
+    base = outcome.failed(action, summary, **facts)
+    trimmed = (raw_output or "").strip()[:_MAX_OUTPUT_CHARS]
+    if not trimmed:
+        return base
+    return f"{base}\n{outcome.untrusted('shortcuts', trimmed)}"
+
+
+def _list_shortcuts() -> tuple[list[str] | None, str, str]:
     try:
         proc = subprocess.run(
             [_SHORTCUTS_BIN, "list"],
@@ -150,15 +163,15 @@ def _list_shortcuts() -> tuple[list[str] | None, str]:
             check=False,
         )
     except FileNotFoundError:
-        return None, "Apple Shortcuts CLI (/usr/bin/shortcuts) was not found on this Mac."
+        return None, "Apple Shortcuts CLI (/usr/bin/shortcuts) was not found on this Mac.", ""
     except subprocess.TimeoutExpired:
-        return None, "Timed out while listing Apple Shortcuts."
+        return None, "Timed out while listing Apple Shortcuts.", ""
     except OSError as exc:
-        return None, f"Could not invoke Apple Shortcuts: {exc}"
+        return None, f"Could not invoke Apple Shortcuts: {exc}", ""
 
     if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout or f"exit code {proc.returncode}").strip()
-        return None, f"Could not list Apple Shortcuts: {detail}"
+        raw_err = _combine_process_output(proc.stderr, proc.stdout)
+        return None, f"Could not list Apple Shortcuts (exit code {proc.returncode}).", raw_err
 
     names: list[str] = []
     seen: set[str] = set()
@@ -167,7 +180,7 @@ def _list_shortcuts() -> tuple[list[str] | None, str]:
         if name and name not in seen:
             seen.add(name)
             names.append(name)
-    return names, ""
+    return names, "", ""
 
 
 def _resolve_shortcut_name(requested: str, installed: list[str]) -> tuple[str | None, str | None]:
@@ -224,8 +237,8 @@ def _execute_shortcut(
                 prefix="jarvis_shortcut_",
                 delete=False,
             ) as tmp:
-                tmp.write(input_text)
                 tmp_path = tmp.name
+                tmp.write(input_text)
             cmd.extend(["--input-path", tmp_path])
 
         proc = subprocess.run(
@@ -248,7 +261,7 @@ def _execute_shortcut(
             f"Shortcut '{shortcut_name}' timed out after {int(timeout_s)}s.",
             shortcut=shortcut_name,
         )
-    except OSError as exc:
+    except (OSError, UnicodeError) as exc:
         return outcome.failed(
             "run",
             f"Could not run shortcut '{shortcut_name}': {exc}",
@@ -262,10 +275,11 @@ def _execute_shortcut(
                 pass
 
     if proc.returncode != 0:
-        err = (proc.stderr or proc.stdout or f"exit code {proc.returncode}").strip()
-        return outcome.failed(
+        raw_err = _combine_process_output(proc.stderr, proc.stdout)
+        return _failed_with_untrusted(
             "run",
-            f"Shortcut '{shortcut_name}' failed: {err}",
+            f"Shortcut '{shortcut_name}' failed (exit code {proc.returncode}).",
+            raw_err,
             shortcut=shortcut_name,
         )
 
@@ -310,9 +324,9 @@ def run(parameters: dict, player=None, session_memory=None) -> str:
         cfg = get_plugin_config("mac_shortcuts") or {}
 
         if action == "list":
-            names, err = _list_shortcuts()
+            names, err, raw_err = _list_shortcuts()
             if names is None:
-                res = outcome.failed("list", err)
+                res = _failed_with_untrusted("list", err, raw_err)
                 _log_problem(player, f"[shortcuts] {err}")
                 return res
             if not names:
@@ -327,9 +341,9 @@ def run(parameters: dict, player=None, session_memory=None) -> str:
         if not shortcut_name:
             return outcome.ask("run", "Which Apple Shortcut would you like me to run?")
 
-        installed, err = _list_shortcuts()
+        installed, err, raw_err = _list_shortcuts()
         if installed is None:
-            res = outcome.failed("run", err, shortcut=shortcut_name)
+            res = _failed_with_untrusted("run", err, raw_err, shortcut=shortcut_name)
             _log_problem(player, f"[shortcuts] {err}")
             return res
 
