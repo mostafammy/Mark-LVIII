@@ -77,6 +77,50 @@ def _linux_session() -> str:
     return ""
 
 
+_MAC_STATIC_WARNING = (
+    "macOS asks for two permissions before an assistant can drive the "
+    "computer: Accessibility (to type and click) and Screen Recording "
+    "(to see the screen), both under System Settings > Privacy & "
+    "Security. Until they are granted, those actions appear to succeed "
+    "and do nothing."
+)
+_MAC_AX_DEEPLINK = (
+    "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+)
+_MAC_SC_DEEPLINK = (
+    "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+)
+
+
+def _probe_mac_accessibility() -> bool | None:
+    try:
+        import ctypes
+        lib = ctypes.CDLL(
+            "/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices"
+        )
+        fn = lib.AXIsProcessTrusted
+        fn.restype = ctypes.c_bool
+        return bool(fn())
+    except Exception:
+        return None
+
+
+def _probe_mac_screen_capture() -> bool | None:
+    try:
+        import Quartz
+        fn = getattr(Quartz, "CGPreflightScreenCaptureAccess", None)
+        if fn is None:
+            return None
+        return bool(fn())
+    except Exception:
+        return None
+
+
+def _mac_permissions() -> tuple[bool | None, bool | None]:
+    """Return (accessibility_granted, screen_recording_granted); None if unknown."""
+    return _probe_mac_accessibility(), _probe_mac_screen_capture()
+
+
 def detect() -> Support:
     """Work out what this machine permits. Never raises, never blocks.
 
@@ -91,16 +135,39 @@ def detect() -> Support:
 
     if system == "Darwin":
         support = Support(os_name="macOS")
-        # There is no reliable way to READ the Accessibility permission without
-        # a native extension, so this cannot be a hard answer — it is a warning
-        # attached to the thing people actually get wrong.
-        support.notes.append(
-            "macOS asks for two permissions before an assistant can drive the "
-            "computer: Accessibility (to type and click) and Screen Recording "
-            "(to see the screen), both under System Settings > Privacy & "
-            "Security. Until they are granted, those actions appear to succeed "
-            "and do nothing."
-        )
+        ax_ok, sc_ok = _mac_permissions()
+        if ax_ok is None and sc_ok is None:
+            support.notes.append(_MAC_STATIC_WARNING)
+            return support
+
+        if ax_ok is False:
+            support.can_control_input = False
+            support.can_focus_windows = False
+            support.notes.append(
+                "macOS Accessibility permission is not granted, so typing, "
+                "clicking and focusing windows will have no effect. Grant it "
+                f"in System Settings ({_MAC_AX_DEEPLINK})."
+            )
+        elif ax_ok is None:
+            support.notes.append(
+                "Could not verify macOS Accessibility permission; if typing "
+                "or clicking has no effect, check System Settings "
+                f"({_MAC_AX_DEEPLINK})."
+            )
+
+        if sc_ok is False:
+            support.can_capture_screen = False
+            support.notes.append(
+                "macOS Screen Recording permission is not granted, so screen "
+                "capture cannot see other windows. Grant it in System "
+                f"Settings ({_MAC_SC_DEEPLINK})."
+            )
+        elif sc_ok is None:
+            support.notes.append(
+                "Could not verify macOS Screen Recording permission; if "
+                "screen capture only sees the wallpaper, check System Settings "
+                f"({_MAC_SC_DEEPLINK})."
+            )
         return support
 
     # ── Linux ────────────────────────────────────────────────────────────────
