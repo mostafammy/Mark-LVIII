@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import os
 import subprocess
 import sys
 import threading
@@ -17,6 +18,9 @@ _PB_TIMEOUT_S = 5.0
 _MAX_TEXT_CHARS = 8_000
 
 _CF_STRING_ENCODING_UTF8 = 0x08000100
+_AX_ERROR_API_DISABLED = -25204
+_AX_ERROR_ATTR_UNSUPPORTED = -25205
+_AX_ERROR_NO_VALUE = -25212
 _CORE_FOUNDATION_PATH = "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"
 _APP_SERVICES_PATH = "/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices"
 
@@ -130,18 +134,22 @@ def _cf_string_to_str(cf: Any, cf_str: Any) -> str | None:
     return buf.value.decode("utf-8", errors="replace")
 
 
-def _read_ax_selected_text() -> str | None:
-    """Read AXSelectedText from the system-wide focused UI element, or return None."""
+def _read_ax_selected_text() -> tuple[str | None, str | None]:
+    """Read AXSelectedText from the focused UI element.
+
+    Returns (selected_text, unavailable_reason). Benign empty selections return
+    (None, None), while permission denial or AX errors return (None, reason).
+    """
     bindings = _load_ax_bindings()
     if bindings is None:
-        return None
+        return None, "macOS Accessibility frameworks unavailable"
     cf, ax = bindings
 
     try:
         if not ax.AXIsProcessTrusted():
-            return None
+            return None, "accessibility permission not granted"
     except Exception:
-        return None
+        return None, "could not verify Accessibility permission"
 
     system_el = None
     focused_attr = None
@@ -152,34 +160,46 @@ def _read_ax_selected_text() -> str | None:
     try:
         system_el = ax.AXUIElementCreateSystemWide()
         if not system_el:
-            return None
+            return None, "could not create system Accessibility element"
 
         focused_attr = cf.CFStringCreateWithCString(
             None, b"AXFocusedUIElement", _CF_STRING_ENCODING_UTF8
         )
         if not focused_attr:
-            return None
+            return None, "could not allocate Accessibility attribute string"
 
         err = ax.AXUIElementCopyAttributeValue(system_el, focused_attr, ctypes.byref(focused_el))
+        if err == _AX_ERROR_API_DISABLED:
+            return None, "accessibility permission not granted"
+        if err == _AX_ERROR_NO_VALUE or (err == 0 and not focused_el.value):
+            return None, None
         if err != 0 or not focused_el.value:
-            return None
+            return None, f"could not query focused UI element (AXError {err})"
 
         selected_attr = cf.CFStringCreateWithCString(
             None, b"AXSelectedText", _CF_STRING_ENCODING_UTF8
         )
         if not selected_attr:
-            return None
+            return None, "could not allocate Accessibility attribute string"
 
         err = ax.AXUIElementCopyAttributeValue(
             focused_el.value, selected_attr, ctypes.byref(selected_val)
         )
-        if err != 0 or not selected_val.value:
-            return None
+        if err == _AX_ERROR_API_DISABLED:
+            return None, "accessibility permission not granted"
+        if err in (_AX_ERROR_NO_VALUE, _AX_ERROR_ATTR_UNSUPPORTED):
+            return None, None
+        if err == 0 and not selected_val.value:
+            return None, None
+        if err != 0:
+            return None, f"could not read AXSelectedText (AXError {err})"
 
         text = _cf_string_to_str(cf, selected_val.value)
-        return text if text else None
-    except Exception:
-        return None
+        if text is None:
+            return None, "focused AXSelectedText was not a readable string"
+        return (text, None) if text else (None, None)
+    except Exception as exc:
+        return None, f"Accessibility read failed: {exc}"
     finally:
         for ptr in (selected_val.value, focused_el.value, selected_attr, focused_attr, system_el):
             if ptr:
@@ -187,6 +207,16 @@ def _read_ax_selected_text() -> str | None:
                     cf.CFRelease(ptr)
                 except Exception:
                     pass
+
+
+def _clipboard_env() -> dict[str, str]:
+    """Ensure pbpaste/pbcopy use UTF-8 even when launched without a shell locale."""
+    env = dict(os.environ)
+    lc_all = (env.get("LC_ALL") or "").strip().upper()
+    if lc_all and "UTF-8" not in lc_all and "UTF8" not in lc_all:
+        env.pop("LC_ALL", None)
+    env["LC_CTYPE"] = "UTF-8"
+    return env
 
 
 def _read_clipboard() -> tuple[str | None, str | None]:
@@ -198,6 +228,7 @@ def _read_clipboard() -> tuple[str | None, str | None]:
             text=True,
             encoding="utf-8",
             errors="replace",
+            env=_clipboard_env(),
             timeout=_PB_TIMEOUT_S,
             check=False,
         )
@@ -226,6 +257,7 @@ def _write_clipboard(text: str) -> tuple[bool, str | None]:
             text=True,
             encoding="utf-8",
             errors="replace",
+            env=_clipboard_env(),
             timeout=_PB_TIMEOUT_S,
             check=False,
         )
@@ -249,46 +281,52 @@ def _format_text_result(action: str, source: str, text: str, **extra_facts: Any)
     if not text:
         return outcome.done(action, source=source, empty=True, length=0, **extra_facts)
 
+    extra = dict(extra_facts)
     original_len = len(text)
     if original_len > _MAX_TEXT_CHARS:
         capped = text[:_MAX_TEXT_CHARS]
+        trunc_note = f"truncated from {original_len} to {_MAX_TEXT_CHARS} chars"
+        prior_note = extra.pop("note", None)
+        merged_note = f"{prior_note}; {trunc_note}" if prior_note else trunc_note
         header = outcome.done(
             action,
             source=source,
             truncated=True,
             original_chars=original_len,
             returned_chars=_MAX_TEXT_CHARS,
-            note=f"truncated from {original_len} to {_MAX_TEXT_CHARS} chars",
-            **extra_facts,
+            note=merged_note,
+            **extra,
         )
     else:
         capped = text
-        header = outcome.done(action, source=source, length=original_len, **extra_facts)
+        header = outcome.done(action, source=source, length=original_len, **extra)
 
     return f"{header}\n{outcome.untrusted(source, capped)}"
 
 
 def _handle_read_selection(player: Any) -> str:
-    selected = _read_ax_selected_text()
+    selected, ax_reason = _read_ax_selected_text()
     if selected:
         return _format_text_result("read_selection", "selection", selected)
 
     clip_text, err = _read_clipboard()
     if clip_text is None:
-        reason = err or "No active selection and could not read the clipboard."
+        if ax_reason:
+            reason = f"{ax_reason}; clipboard fallback also failed: {err}"
+        else:
+            reason = err or "No active selection and could not read the clipboard."
         _log_problem(player, f"[context_assist] {reason}")
         return outcome.failed("read_selection", reason)
 
-    if not clip_text:
-        return _format_text_result(
-            "read_selection",
-            "clipboard",
-            "",
-            fallback=True,
-            note="no active selection; clipboard is empty",
-        )
+    extra: dict[str, Any] = {"fallback": True}
+    if ax_reason:
+        extra["ax_unavailable"] = True
+        suffix = " (clipboard is empty)" if not clip_text else ""
+        extra["note"] = f"{ax_reason}; fell back to clipboard{suffix}"
+    elif not clip_text:
+        extra["note"] = "no active selection; clipboard is empty"
 
-    return _format_text_result("read_selection", "clipboard", clip_text, fallback=True)
+    return _format_text_result("read_selection", "clipboard", clip_text, **extra)
 
 
 def _handle_read_clipboard(player: Any) -> str:
