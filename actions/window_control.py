@@ -21,7 +21,8 @@ WHERE IT WORKS
     monitors, any scaling; the invisible resize border Windows 10/11 adds is
     taken into account, so a half really is a half). Linux (X11): with wmctrl
     and xdotool installed. macOS: through System Events (minimise, maximise,
-    halves, front). What a system cannot do is said, not pretended.
+    halves, front, move between monitors). What a system cannot do is said, not
+    pretended.
 """
 from __future__ import annotations
 
@@ -279,32 +280,282 @@ def _linux_do(action: str, wid: str, monitor: str = "") -> tuple[bool, str]:
 
 # ── macOS: System Events ──────────────────────────────────────────────────────
 
-def _mac_do(action: str, app: str) -> tuple[bool, str]:
-    if not app:
-        return False, "on macOS, say which application"
-    name = app.replace('"', "")
-    scripts = {
-        "minimize": f'tell application "System Events" to set value of attribute "AXMinimized" '
-                    f'of every window of process "{name}" to true',
-        "restore": f'tell application "System Events" to set value of attribute "AXMinimized" '
-                   f'of every window of process "{name}" to false',
-        "focus": f'tell application "{name}" to activate',
-        "maximize": f'tell application "Finder" to set b to bounds of window of desktop\n'
-                    f'tell application "{name}" to set bounds of front window to b',
-        "snap_left": f'tell application "Finder" to set b to bounds of window of desktop\n'
-                     f'tell application "{name}" to set bounds of front window to '
-                     f'{{item 1 of b, item 2 of b, (item 3 of b) div 2, item 4 of b}}',
-        "snap_right": f'tell application "Finder" to set b to bounds of window of desktop\n'
-                      f'tell application "{name}" to set bounds of front window to '
-                      f'{{(item 3 of b) div 2, item 2 of b, item 3 of b, item 4 of b}}',
-    }
-    if action not in scripts:
-        return False, "moving a window to another monitor is not supported on macOS yet"
-    ok = subprocess.run(["osascript", "-e", scripts[action]], capture_output=True,
-                        timeout=10).returncode == 0
-    return ok, {"minimize": "minimized", "restore": "restored", "focus": "brought to the front",
-                "maximize": "maximized", "snap_left": "on the left half",
-                "snap_right": "on the right half"}[action]
+_MAC_GET_RECT_SCRIPT = (
+    "on run argv\n"
+    '  tell application "System Events"\n'
+    "    tell window 1 of process (item 1 of argv)\n"
+    "      set p to position\n"
+    "      set s to size\n"
+    '      return (item 1 of p as integer as text) & "," & (item 2 of p as integer as text) '
+    '& "," & (item 1 of s as integer as text) & "," & (item 2 of s as integer as text)\n'
+    "    end tell\n"
+    "  end tell\n"
+    "end run"
+)
+
+_MAC_SET_RECT_SCRIPT = (
+    "on run argv\n"
+    "  set x to (item 2 of argv) as integer\n"
+    "  set y to (item 3 of argv) as integer\n"
+    "  set w to (item 4 of argv) as integer\n"
+    "  set h to (item 5 of argv) as integer\n"
+    '  tell application "System Events"\n'
+    "    tell window 1 of process (item 1 of argv)\n"
+    "      set position to {x, y}\n"
+    "      set size to {w, h}\n"
+    "      set position to {x, y}\n"
+    "      set p to position\n"
+    "      set s to size\n"
+    '      return (item 1 of p as integer as text) & "," & (item 2 of p as integer as text) '
+    '& "," & (item 1 of s as integer as text) & "," & (item 2 of s as integer as text)\n'
+    "    end tell\n"
+    "  end tell\n"
+    "end run"
+)
+
+_MAC_FOCUS_SCRIPT = (
+    "on run argv\n"
+    "  set appName to item 1 of argv\n"
+    "  tell application appName to activate\n"
+    "  delay 0.1\n"
+    "  try\n"
+    '    tell application "System Events"\n'
+    "      return (frontmost of process appName) as text\n"
+    "    end tell\n"
+    "  on error\n"
+    '    return ""\n'
+    "  end try\n"
+    "end run"
+)
+
+
+def _mac_osascript(script: str, *args: str) -> tuple[bool, str]:
+    """Run an AppleScript with all untrusted strings passed via argv."""
+    try:
+        proc = subprocess.run(
+            ["osascript", "-e", script, "--", *args],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except Exception as exc:                                        # noqa: BLE001
+        return False, str(exc)
+    if proc.returncode != 0:
+        return False, (proc.stderr or proc.stdout or "").strip()
+    return True, (proc.stdout or "").strip()
+
+
+def _mac_err_reason(err: str, fallback: str) -> str:
+    low = (err or "").lower()
+    if "assistive" in low or "accessibility" in low or "-1719" in low or "-25211" in low:
+        return "Accessibility permission is required (System Settings > Privacy & Security > Accessibility)"
+    return err or fallback
+
+
+def _mac_visible_frames() -> list[tuple[int, int, int, int]]:
+    """Visible frames as (left, top, right, bottom) in AX top-left coordinates,
+    sorted left to right. [] when AppKit or screen data is unavailable."""
+    try:
+        import AppKit
+    except Exception:                                               # noqa: BLE001
+        return []
+    try:
+        screens = list(AppKit.NSScreen.screens() or [])
+        if not screens:
+            return []
+        primary_h = float(screens[0].frame().size.height)
+        frames: list[tuple[int, int, int, int]] = []
+        for s in screens:
+            v = s.visibleFrame()
+            l = int(round(float(v.origin.x)))
+            w = int(round(float(v.size.width)))
+            h = int(round(float(v.size.height)))
+            t = int(round(primary_h - (float(v.origin.y) + float(v.size.height))))
+            frames.append((l, t, l + w, t + h))
+        return sorted(frames, key=lambda r: (r[0], r[1]))
+    except Exception:                                               # noqa: BLE001
+        return []
+
+
+def _mac_monitor_index(rect: tuple[int, int, int, int],
+                       frames: list[tuple[int, int, int, int]]) -> int:
+    """Index into `frames` containing the center of `rect` (or largest overlap)."""
+    x, y, w, h = rect
+    cx, cy = x + w // 2, y + h // 2
+    for i, (ml, mt, mr, mb) in enumerate(frames):
+        if ml <= cx < mr and mt <= cy < mb:
+            return i
+    best_i, best_area = 0, 0
+    for i, (ml, mt, mr, mb) in enumerate(frames):
+        ow = max(0, min(x + w, mr) - max(x, ml))
+        oh = max(0, min(y + h, mb) - max(y, mt))
+        area = ow * oh
+        if area > best_area:
+            best_area, best_i = area, i
+    return best_i
+
+
+def _mac_parse_rect(text: str) -> tuple[int, int, int, int] | None:
+    parts = [part.strip() for part in (text or "").split(",")]
+    if len(parts) != 4:
+        return None
+    try:
+        x, y, w, h = (int(round(float(part))) for part in parts)
+    except ValueError:
+        return None
+    return x, y, w, h
+
+
+def _mac_get_window_rect(app: str) -> tuple[tuple[int, int, int, int] | None, str]:
+    ok, out = _mac_osascript(_MAC_GET_RECT_SCRIPT, app)
+    if not ok:
+        return None, _mac_err_reason(out, f"could not read {app}'s front window bounds")
+    rect = _mac_parse_rect(out)
+    if rect is None:
+        return None, f"could not parse {app}'s front window bounds"
+    return rect, ""
+
+
+def _mac_resolve_app(app: str) -> str:
+    """Return `app` as given, or the frontmost non-JARVIS application name."""
+    if app:
+        return app
+    from core import appidentity, screenview
+    own = appidentity.own_pids()
+    for pid, owner, _title in screenview.front_windows():
+        if pid in own:
+            continue
+        name = str(owner or "").strip()
+        if name:
+            return name
+    return ""
+
+
+def _mac_execute(action: str, app: str, monitor: str = "") -> tuple[str, str, str]:
+    """Run a macOS window action and return (status, target_app, detail)."""
+    target = _mac_resolve_app(app)
+    if not target:
+        return outcome.FAILED, app, "there is no window to act on (the assistant's own are never touched)"
+
+    if action in ("minimize", "restore"):
+        want = "true" if action == "minimize" else "false"
+        label = "minimized" if action == "minimize" else "restored"
+        script = (
+            "on run argv\n"
+            '  tell application "System Events"\n'
+            "    set proc to process (item 1 of argv)\n"
+            '    if (count of windows of proc) is 0 then error "no open windows"\n'
+            f'    set value of attribute "AXMinimized" of every window of proc to {want}\n'
+            "    delay 0.1\n"
+            "    set ok to true\n"
+            "    repeat with w in windows of proc\n"
+            f'      if value of attribute "AXMinimized" of w is not {want} then set ok to false\n'
+            "    end repeat\n"
+            "    return ok as text\n"
+            "  end tell\n"
+            "end run"
+        )
+        ok, out = _mac_osascript(script, target)
+        if not ok:
+            return outcome.FAILED, target, _mac_err_reason(out, f"could not {action} {target}")
+        if out.lower() == "true":
+            return outcome.DONE, target, label
+        if out.lower() == "false":
+            return outcome.FAILED, target, f"{target} is not {label} - the window did not change"
+        return outcome.UNVERIFIED, target, f"asked to {action} {target}, could not confirm it changed"
+
+    if action == "focus":
+        ok, out = _mac_osascript(_MAC_FOCUS_SCRIPT, target)
+        if not ok:
+            return outcome.FAILED, target, _mac_err_reason(out, f"could not bring {target} to the front")
+        if out.lower() == "true":
+            return outcome.DONE, target, "brought to the front"
+        if out.lower() == "false":
+            return outcome.FAILED, target, f"{target} was not brought to the front"
+        return outcome.UNVERIFIED, target, f"asked {target} to activate, could not confirm it is frontmost"
+
+    if action in ("maximize", "snap_left", "snap_right"):
+        frames = _mac_visible_frames()
+        if not frames:
+            return outcome.FAILED, target, "screen bounds could not be read (AppKit unavailable or no displays)"
+        cur, err = _mac_get_window_rect(target)
+        if cur is None:
+            return outcome.FAILED, target, err
+        l, t, r, b = frames[_mac_monitor_index(cur, frames)]
+        mid = (l + r) // 2
+        if action == "maximize":
+            area = (l, t, r - l, b - t)
+            label = "maximized"
+        elif action == "snap_left":
+            area = (l, t, mid - l, b - t)
+            label = "on the left half"
+        else:
+            area = (mid, t, r - mid, b - t)
+            label = "on the right half"
+        ok, out = _mac_osascript(_MAC_SET_RECT_SCRIPT, target, *(str(v) for v in area))
+        if not ok:
+            return outcome.FAILED, target, _mac_err_reason(out, f"could not move {target}")
+        got = _mac_parse_rect(out)
+        if got is None:
+            return outcome.UNVERIFIED, target, f"asked to place {target} {label}, could not read back window bounds"
+        if all(abs(a - e) <= 8 for a, e in zip(got, area)):
+            return outcome.DONE, target, label
+        return outcome.FAILED, target, f"{target} is not {label} - the window did not change"
+
+    if action == "move_to_monitor":
+        frames = _mac_visible_frames()
+        if not frames:
+            return outcome.FAILED, target, "screen bounds could not be read (AppKit unavailable or no displays)"
+        if len(frames) < 2:
+            return outcome.FAILED, target, "there is only one monitor"
+        cur, err = _mac_get_window_rect(target)
+        if cur is None:
+            return outcome.FAILED, target, err
+        here = _mac_monitor_index(cur, frames)
+        want = str(monitor or "next").strip().lower()
+        if want in ("next", "other", "second", ""):
+            target_idx = (here + 1) % len(frames)
+        elif want in ("previous", "prev"):
+            target_idx = (here - 1) % len(frames)
+        elif want.isdigit() and 1 <= int(want) <= len(frames):
+            target_idx = int(want) - 1
+        else:
+            return outcome.FAILED, target, (
+                f"there is no monitor '{monitor}' (this computer has {len(frames)}, numbered left to right)"
+            )
+        if target_idx == here:
+            return outcome.DONE, target, f"already on monitor {here + 1}"
+        tl, tt, tr, tb = frames[target_idx]
+        w = min(cur[2], tr - tl)
+        h = min(cur[3], tb - tt)
+        area = (tl, tt, w, h)
+        ok, out = _mac_osascript(_MAC_SET_RECT_SCRIPT, target, *(str(v) for v in area))
+        if not ok:
+            return outcome.FAILED, target, _mac_err_reason(out, f"could not move {target}")
+        got = _mac_parse_rect(out)
+        if got is None:
+            return outcome.UNVERIFIED, target, (
+                f"asked to move {target} to monitor {target_idx + 1}, could not read back window bounds"
+            )
+        if _mac_monitor_index(got, frames) == target_idx:
+            return outcome.DONE, target, f"on monitor {target_idx + 1}"
+        return outcome.FAILED, target, f"{target} is not on monitor {target_idx + 1} - the window did not move"
+
+    return outcome.FAILED, target, f"no window action called {action!r}"
+
+
+def _mac_do(action: str, app: str, monitor: str = "") -> tuple[bool, str]:
+    status, _target, detail = _mac_execute(action, app, monitor)
+    return status == outcome.DONE, detail
+
+
+def _mac_run(action: str, app: str, monitor: str = "") -> str:
+    status, target, detail = _mac_execute(action, app, monitor)
+    if status == outcome.DONE:
+        return outcome.done("window_control", app=target, now=detail, verified=True)
+    if status == outcome.UNVERIFIED:
+        return outcome.unverified("window_control", detail, app=target)
+    return outcome.failed("window_control", detail, app=target)
 
 
 # ── one app's sound (Windows) ─────────────────────────────────────────────────
@@ -403,9 +654,7 @@ def window_control(parameters: dict, player=None, **_ignored) -> str:
             return outcome.done("window_control", open=", ".join(
                 f"{_label(r)}{' (minimized)' if r.get('minimized') else ''}" for r in rows[:20]) or "nothing")
         if _OS == "Darwin":
-            ok, said = _mac_do(action, app)
-            return outcome.done("window_control", app=app, now=said) if ok else \
-                outcome.failed("window_control", said, app=app)
+            return _mac_run(action, app, str(p.get("monitor") or ""))
         if _OS == "Linux":
             if not (shutil.which("wmctrl") and shutil.which("xdotool")):
                 return outcome.failed("window_control", "this needs wmctrl and xdotool installed "
