@@ -137,6 +137,10 @@ class AppleWorkspaceTests(unittest.TestCase):
             {"title": "File Scheme", "location": "file:///etc/passwd", "description": "", "url": ""},
             {"title": "Custom Zoom", "location": "zoommtg://zoom.us/join?confno=1", "description": "", "url": ""},
             {"title": "Spoofed Host", "location": "https://zoom.us.evil.com/j/123", "description": "", "url": ""},
+            {"title": "Backslash Bypass", "location": r"https://evil.com\.zoom.us/j/123", "description": "", "url": ""},
+            {"title": "Percent Slash Bypass", "location": "https://evil.com%2f.meet.google.com/abc", "description": "", "url": ""},
+            {"title": "Empty Userinfo", "location": "https://@zoom.us/j/123", "description": "", "url": ""},
+            {"title": "Empty User Pass", "location": "https://:@zoom.us/j/123", "description": "", "url": ""},
         ]
         for event in bad_events:
             with self.subTest(title=event["title"]):
@@ -152,6 +156,33 @@ class AppleWorkspaceTests(unittest.TestCase):
                     self.assertTrue(res.startswith("status=failed "), res)
                     # Only the read-only Calendar JXA call should have run; never `open`.
                     self.assertEqual(mock_run.call_count, 1)
+
+    def test_calendar_join_meeting_long_description_past_600_chars(self) -> None:
+        mod = self._import_plugin()
+        self.assertNotIn("desc.slice(0, 600)", mod._JXA_CALENDAR_LIST)
+        self.assertIn("desc.slice(0, 4000)", mod._JXA_CALENDAR_LIST)
+        long_desc = ("Agenda item details. " * 40) + "\nJoin: https://us02web.zoom.us/j/777888999"
+        self.assertGreater(long_desc.index("https://"), 600)
+        event = {
+            "title": "Deep Agenda Sync",
+            "start": "2026-12-25T16:00:00Z",
+            "end": "2026-12-25T17:00:00Z",
+            "location": "Virtual",
+            "description": long_desc,
+            "url": "",
+        }
+        with (
+            patch.object(mod.sys, "platform", "darwin"),
+            patch.object(
+                mod.subprocess,
+                "run",
+                side_effect=[_completed(json.dumps([event])), _completed("")],
+            ) as mock_run,
+        ):
+            res = mod.run({"action": "calendar_join_meeting"})
+            self.assertTrue(res.startswith("status=unverified "), res)
+            self.assertIn("https://us02web.zoom.us/j/777888999", res)
+            self.assertEqual(mock_run.call_args_list[1].args[0], ["open", "https://us02web.zoom.us/j/777888999"])
 
     def test_calendar_today_and_next_wrap_untrusted_and_show_content(self) -> None:
         mod = self._import_plugin()
@@ -416,6 +447,43 @@ class AppleWorkspaceTests(unittest.TestCase):
             self.assertIn(".send()", send_script)
             self.assertNotIn("alice@example.com", send_script)
             self.assertEqual(json.loads(send_argv[0]), ["alice@example.com"])
+
+    def test_mail_draft_long_body_never_silently_truncates_confirm(self) -> None:
+        mod = self._import_plugin()
+        alice = Contact(name="Alice Smith", phones=(), emails=("alice@example.com",), source="contacts")
+        resolved = ResolveResult(status="exact", contact=alice, candidates=(alice,))
+        long_body = ("A" * 2050) + " HIDDEN_TAIL_TOKEN"
+
+        with (
+            patch.object(mod.sys, "platform", "darwin"),
+            patch.object(mod.contacts, "resolve", return_value=resolved),
+            patch.object(mod.confirm, "request") as mock_confirm,
+            patch.object(
+                mod.subprocess,
+                "run",
+                return_value=_completed(json.dumps({"id": "M-2", "visible": True, "verified": True})),
+            ) as mock_run,
+        ):
+            res = mod.run(
+                {
+                    "action": "mail_draft",
+                    "to": "Alice",
+                    "subject": "Long Email",
+                    "body": long_body,
+                    "send": True,
+                }
+            )
+            mock_confirm.assert_not_called()
+            self.assertTrue(res.startswith("status=ask "), res)
+            self.assertIn("draft", res.lower())
+            self.assertIn("not sent", res.lower())
+            self.assertIn("sent=false", res)
+            mock_run.assert_called_once()
+            cmd = mock_run.call_args.args[0]
+            script = cmd[cmd.index("-e") + 1]
+            argv = cmd[cmd.index("--") + 1 :]
+            self.assertNotIn(".send(", script)
+            self.assertEqual(argv[3], long_body)
 
     def test_mail_draft_ambiguous_and_not_found_contacts_return_ask(self) -> None:
         mod = self._import_plugin()

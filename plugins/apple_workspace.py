@@ -22,6 +22,7 @@ _MAX_ITEMS = 25
 _MAX_SNIPPET_CHARS = 350
 _MAX_RETURN_CHARS = 2400
 _MAX_DISPLAY_CHARS = 4000
+_MAX_CONFIRM_BODY_CHARS = 2000
 _DEFAULT_DURATION_MINUTES = 30
 _MIN_DURATION_MINUTES = 1
 _MAX_DURATION_MINUTES = 1440
@@ -42,6 +43,7 @@ _NON_HTTPS_MEETING_SCHEMES: frozenset[str] = frozenset(
 _URL_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s<>\"'\)\]]+")
 _SPECIAL_SCHEME_RE = re.compile(r"\b(?:javascript|data|vbscript):[^\s<>\"']*|file:///[^\s<>\"']*", re.IGNORECASE)
 _EMAIL_RE = re.compile(r"^[^@\s\r\n\x00]+@[^@\s\r\n\x00]+\.[^@\s\r\n\x00]+$")
+_SAFE_HOST_RE = re.compile(r"^[a-z0-9.-]+$")
 
 # ── JXA scripts (all untrusted inputs MUST arrive via argv after "--") ───────
 
@@ -116,7 +118,7 @@ function run(argv) {
                 end: (eDate && !isNaN(eDate.getTime())) ? eDate.toISOString() : "",
                 startMs: sMs,
                 location: loc,
-                description: desc.slice(0, 600),
+                description: desc.slice(0, 4000),
                 url: url
             });
         }
@@ -719,9 +721,24 @@ def _extract_meeting_url(event: dict[str, Any]) -> tuple[str | None, str, str | 
             except ValueError:
                 continue
             scheme = (parsed.scheme or "").lower()
+            netloc = parsed.netloc or ""
             host = (parsed.hostname or "").lower()
-            provider = _match_meeting_provider(host) if host else ""
-            if scheme == "https" and provider and not parsed.username and not parsed.password:
+            netloc_suspicious = (
+                "@" in netloc
+                or "\\" in netloc
+                or "%" in netloc
+                or bool(parsed.username)
+                or bool(parsed.password)
+            )
+            safe_host = bool(
+                host
+                and not netloc_suspicious
+                and _SAFE_HOST_RE.fullmatch(host)
+                and not host.startswith(".")
+                and ".." not in host
+            )
+            provider = _match_meeting_provider(host) if safe_host else ""
+            if scheme == "https" and provider:
                 return candidate, provider, None
             if scheme != "https":
                 if (
@@ -1159,6 +1176,49 @@ def _report_mail_send(player: Any, recipient: str, result: str) -> None:
             pass
 
 
+def _create_mail_draft(
+    to_email: str,
+    cc_emails: list[str],
+    subject: str,
+    body: str,
+    player: Any,
+) -> tuple[str, str]:
+    """Create a visible Mail.app draft only. Returns (status_kind, outcome_str)."""
+    ok, raw, jxa_err = _run_jxa(
+        _JXA_MAIL_CREATE_DRAFT,
+        [json.dumps([to_email]), json.dumps(cc_emails), subject, body],
+        app_name="Mail",
+    )
+    if not ok:
+        _log_problem(player, f"[mail] {jxa_err[:160]}")
+        return "failed", outcome.failed("mail_draft", jxa_err, to=to_email)
+
+    data, parse_err = _parse_json_output(raw, "Mail")
+    if parse_err or not isinstance(data, dict):
+        return "unverified", outcome.unverified(
+            "mail_draft",
+            parse_err or "Mail returned no confirmation data; check open draft windows.",
+            to=to_email,
+            sent=False,
+        )
+
+    verified = bool(data.get("verified"))
+    if verified:
+        return "done", outcome.done(
+            "mail_draft",
+            to=to_email,
+            sent=False,
+            visible=bool(data.get("visible", True)),
+            verified=True,
+        )
+    return "unverified", outcome.unverified(
+        "mail_draft",
+        "Requested a visible draft in Mail.app, but could not confirm it opened.",
+        to=to_email,
+        sent=False,
+    )
+
+
 def _handle_mail_draft(params: dict[str, Any], player: Any) -> str:
     to_raw = str(params.get("to") or "").strip()
     cc_raw = str(params.get("cc") or "").strip()
@@ -1182,12 +1242,34 @@ def _handle_mail_draft(params: dict[str, Any], player: Any) -> str:
             cc_emails.append(cc_addr)
 
     if should_send:
+        if len(body) > _MAX_CONFIRM_BODY_CHARS:
+            draft_status, draft_result = _create_mail_draft(to_email, cc_emails, subject, body, player)
+            if draft_status == "failed":
+                return draft_result
+            draft_note = (
+                "I opened it as a visible draft in Mail.app (not sent)"
+                if draft_status == "done"
+                else "I requested a visible draft in Mail.app (not sent), though I could not confirm it opened"
+            )
+            return outcome.ask(
+                "mail_draft",
+                (
+                    f"This email body is {len(body)} characters, which is too long to review "
+                    f"completely in the HUD confirmation banner. {draft_note}; please review "
+                    f"and send it directly from Mail.app."
+                ),
+                to=to_email,
+                sent=False,
+                length=len(body),
+                draft_verified=draft_status == "done",
+            )
+
         detail_lines = [f"To: {display_name} <{to_email}>"]
         if cc_emails:
             detail_lines.append(f"CC: {', '.join(cc_emails)}")
         detail_lines.append(f"Subject: {subject or '(No subject)'}")
         detail_lines.append("")
-        detail_lines.append(body[:1000])
+        detail_lines.append(body)
 
         def _run_confirmed() -> str:
             return _send_mail_jxa([to_email], cc_emails, subject, body)
@@ -1200,39 +1282,8 @@ def _handle_mail_draft(params: dict[str, Any], player: Any) -> str:
             report=lambda res: _report_mail_send(player, display_name, res),
         )
 
-    ok, raw, jxa_err = _run_jxa(
-        _JXA_MAIL_CREATE_DRAFT,
-        [json.dumps([to_email]), json.dumps(cc_emails), subject, body],
-        app_name="Mail",
-    )
-    if not ok:
-        _log_problem(player, f"[mail] {jxa_err[:160]}")
-        return outcome.failed("mail_draft", jxa_err, to=to_email)
-
-    data, parse_err = _parse_json_output(raw, "Mail")
-    if parse_err or not isinstance(data, dict):
-        return outcome.unverified(
-            "mail_draft",
-            parse_err or "Mail returned no confirmation data; check open draft windows.",
-            to=to_email,
-            sent=False,
-        )
-
-    verified = bool(data.get("verified"))
-    if verified:
-        return outcome.done(
-            "mail_draft",
-            to=to_email,
-            sent=False,
-            visible=bool(data.get("visible", True)),
-            verified=True,
-        )
-    return outcome.unverified(
-        "mail_draft",
-        "Requested a visible draft in Mail.app, but could not confirm it opened.",
-        to=to_email,
-        sent=False,
-    )
+    _, draft_result = _create_mail_draft(to_email, cc_emails, subject, body, player)
+    return draft_result
 
 
 # ── Entrypoint ───────────────────────────────────────────────────────────────
