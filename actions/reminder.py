@@ -232,7 +232,11 @@ function run(argv) {
         remindMeDate: due
     });
     targetList.reminders.push(item);
-    return item.id() || "ok";
+    try {
+        return item.id() || "ok";
+    } catch (e) {
+        return "ok";
+    }
 }
 """.strip()
 
@@ -269,31 +273,28 @@ def _schedule_apple_reminders(target_dt: datetime, message: str) -> bool:
     return True
 
 
-def _inject_mac_plist_cleanup(script_path: Path, plist_path: Path) -> None:
+def _inject_mac_plist_cleanup(script_path: Path, plist_path: Path, label: str) -> None:
     plist_literal = json.dumps(str(plist_path))
-    cleanup_block = f"""# Unload LaunchAgent and remove plist after firing
+    label_literal = json.dumps(label)
+    cleanup_block = f"""# Remove plist and bootout LaunchAgent after firing (unlink first so bootout never blocks cleanup)
 try:
-    import pathlib as _pathlib, signal as _sig, subprocess as _sp
-    try:
-        _sig.signal(_sig.SIGTERM, _sig.SIG_IGN)
-    except Exception:
-        pass
+    import os as _os, pathlib as _pathlib, subprocess as _sp
     _plist = _pathlib.Path({plist_literal})
-    _sp.run(["launchctl", "unload", str(_plist)], capture_output=True, check=False)
     _plist.unlink(missing_ok=True)
+    _sp.run(
+        ["launchctl", "bootout", f"gui/{{_os.getuid()}}/" + {label_literal}],
+        capture_output=True,
+        check=False,
+        timeout=5,
+    )
 except Exception:
     pass
 """
     existing = script_path.read_text(encoding="utf-8") if script_path.exists() else ""
-    if str(plist_path) in existing:
+    if label in existing and "_plist.unlink" in existing:
         return
-    marker = "# Self-delete after firing"
-    if marker in existing:
-        updated = existing.replace(marker, f"{cleanup_block}\n{marker}", 1)
-    else:
-        sep = "" if (not existing or existing.endswith("\n")) else "\n"
-        updated = f"{existing}{sep}{cleanup_block}"
-    script_path.write_text(updated, encoding="utf-8")
+    sep = "" if (not existing or existing.endswith("\n")) else "\n"
+    script_path.write_text(f"{existing}{sep}{cleanup_block}", encoding="utf-8")
 
 
 def _schedule_mac(target_dt: datetime, task_name: str,
@@ -330,7 +331,7 @@ def _schedule_mac(target_dt: datetime, task_name: str,
 """
     plist_path.write_text(plist_content, encoding="utf-8")
     plist_path.chmod(0o644)
-    _inject_mac_plist_cleanup(script_path, plist_path)
+    _inject_mac_plist_cleanup(script_path, plist_path, label)
 
     result = subprocess.run(
         ["launchctl", "load", str(plist_path)],

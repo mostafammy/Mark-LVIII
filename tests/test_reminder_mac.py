@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import os
 import plistlib
 import runpy
+import signal
 import subprocess
 import sys
 import tempfile
@@ -69,6 +71,7 @@ class ReminderMacTests(unittest.TestCase):
             # Ensure untrusted values are passed via argv, never interpolated into script source.
             self.assertIn("function run(argv)", script_src)
             self.assertIn('Application("Reminders")', script_src)
+            self.assertIn('try {\n        return item.id() || "ok";\n    } catch (e) {\n        return "ok";\n    }', script_src)
             self.assertNotIn("Call", script_src)
             self.assertNotIn(target_dt.isoformat(), script_src)
 
@@ -150,10 +153,14 @@ class ReminderMacTests(unittest.TestCase):
             self.assertEqual(plist_data["ProgramArguments"], [sys.executable, str(script_path)])
 
             # Execute the generated notify script with mocked subprocess & disabled plyer.
-            exec_cmds: list[list[str]] = []
+            exec_calls: list[tuple[list[str], dict, bool]] = []
+            prev_sigterm = signal.getsignal(signal.SIGTERM)
+            self.addCleanup(signal.signal, signal.SIGTERM, prev_sigterm)
 
             def fake_script_run(cmd, **kwargs):
-                exec_cmds.append(list(cmd))
+                exec_calls.append((list(cmd), dict(kwargs), plist_path.exists()))
+                if cmd and cmd[0] == "launchctl":
+                    raise subprocess.TimeoutExpired(cmd=cmd, timeout=kwargs.get("timeout", 5))
                 return _proc(0)
 
             with (
@@ -162,17 +169,20 @@ class ReminderMacTests(unittest.TestCase):
             ):
                 runpy.run_path(str(script_path), run_name="__main__")
 
-            # Should notify via osascript JXA argv and then unload + delete plist & script.
-            osascript_cmds = [c for c in exec_cmds if c and c[0] == "osascript"]
-            self.assertEqual(len(osascript_cmds), 1)
-            self.assertIn("--", osascript_cmds[0])
-            self.assertIn(message, osascript_cmds[0][osascript_cmds[0].index("--") + 1 :])
+            # Should notify via osascript JXA argv, unlink plist first, then bootout with timeout.
+            osascript_calls = [c for c in exec_calls if c[0] and c[0][0] == "osascript"]
+            self.assertEqual(len(osascript_calls), 1)
+            self.assertIn("--", osascript_calls[0][0])
+            self.assertIn(message, osascript_calls[0][0][osascript_calls[0][0].index("--") + 1 :])
 
-            unload_cmds = [
-                c for c in exec_cmds if c and c[0] == "launchctl" and c[1] in ("unload", "bootout")
+            bootout_calls = [
+                c for c in exec_calls if c[0] and c[0][0] == "launchctl" and c[0][1] == "bootout"
             ]
-            self.assertEqual(len(unload_cmds), 1)
-            self.assertIn(str(plist_path), unload_cmds[0])
+            self.assertEqual(len(bootout_calls), 1)
+            bootout_cmd, bootout_kwargs, plist_existed_before_bootout = bootout_calls[0]
+            self.assertEqual(bootout_cmd, ["launchctl", "bootout", f"gui/{os.getuid()}/{label}"])
+            self.assertEqual(bootout_kwargs.get("timeout"), 5)
+            self.assertFalse(plist_existed_before_bootout)
             self.assertFalse(plist_path.exists())
             self.assertFalse(script_path.exists())
 
