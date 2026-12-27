@@ -173,10 +173,20 @@ you.
   sensitivity (`Standard` / `Balanced` / `Strict`), and disabling lock/auto-lock
   live strictly in **Plugin Settings → FACE LOCK**; voice commands can only lock
   now, check status, or turn auto-lock on.
-* **Voice Lock** (**CONTROLS → VOICE LOCK**) installs a local WeSpeaker ONNX
-  speaker model into `models/voice/`, enrolls 3 spoken prompts, and gates live
-  microphone audio so only the owner's voice reaches the assistant (including
-  single-utterance wake-word commands).
+* **Voice Lock** (**CONTROLS → VOICE LOCK**) installs local ONNX models into
+  `models/voice/` via the existing `sherpa-onnx` runtime —
+  `wespeaker_en_voxceleb_resnet34_LM` (26.5 MB, 256-dim) and `silero_vad.onnx`
+  (~2 MB, with an `AdaptiveEnergyVad` fallback) — and runs unified DSP
+  conditioning (`core/security/audio_prep.py`: DC removal, 60–90 Hz high-pass
+  filter, boundary-only trim, and clip quality gates). It enrolls via a
+  quality-gated **5-step bilingual** flow (4 English prompts + an optional
+  Arabic slot) and gates live microphone audio with a progressive multi-stage
+  `VoiceGate` (`0.75 / 1.35 / 2.00 s` checkpoints over a contiguous speech span)
+  and a role-safe **15 s conversational `SpeakerLease`** (including
+  single-utterance wake-word commands). Structured verification telemetry is
+  available via the opt-in `voice_lock_debug` config flag
+  (`memory/config_manager.py`), and older `wespeaker_en_voxceleb_resnet34`
+  installs display an upgrade banner in **CONTROLS → VOICE LOCK**.
 * Biometric profiles are stored locally (`0600`, git-ignored) in
   `config/security_profiles.json` (with one-time automatic migration from
   `config/owner_face.json` and `config/owner_voice.json`), separate from

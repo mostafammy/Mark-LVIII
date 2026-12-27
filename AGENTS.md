@@ -102,6 +102,26 @@ a small built-in fallback — instead of crashing.
   `gui/style.py` — `hud_font(size)`, `mono_font(size)`, `px_font(px)` — never a
   hard-coded family.
 
+## Voice Lock
+
+- Speaker engine (`core/security/speaker_engine.py`): `wespeaker_en_voxceleb_resnet34_LM`
+  (26.5 MB, 256-dim) paired with `silero_vad.onnx` (~2 MB via `sherpa-onnx`),
+  falling back to bounded `AdaptiveEnergyVad` (`core/security/vad.py`) when the
+  Silero model is unavailable. Existing `wespeaker_en_voxceleb_resnet34` installs
+  surface an upgrade/re-enroll banner in **CONTROLS → VOICE LOCK**.
+- Audio conditioning (`core/security/audio_prep.py`): single shared pipeline for
+  enrollment and live verification (DC removal, 60–90 Hz HPF, boundary-only
+  trim, and clip quality gates). Do not reintroduce interior silence slicing.
+- Gate & lease: `VoiceGate` (`core/security/voice_gate.py`) evaluates
+  progressive checkpoints at `0.75 / 1.35 / 2.00 s` over a contiguous speech
+  span. `SpeakerLease` (`core/security/speaker_lease.py`) grants a role-safe
+  15 s conversational lease for short follow-up utterances using
+  `VoiceThresholdPolicy` (`core/security/sensitivity.py`).
+- Enrollment (`core/security/voice_enrollment.py`): quality-gated 5-step
+  bilingual flow (4 English prompts + optional Arabic slot).
+- Telemetry: opt-in `voice_lock_debug` flag in `memory/config_manager.py`
+  (`get_voice_lock_debug` / `save_voice_lock_debug`).
+
 ## General
 
 - Never send a child process's output to `DEVNULL` without logging it, and
