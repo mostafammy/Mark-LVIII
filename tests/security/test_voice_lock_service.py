@@ -124,6 +124,7 @@ class VoiceLockServiceTests(unittest.TestCase):
             patch.object(
                 config_manager, "save_voice_lock_sensitivity", side_effect=fake_save_sensitivity
             ),
+            patch.object(speaker_engine, "is_vad_ready", return_value=False),
         ]
         for p in self._patches:
             p.start()
@@ -880,6 +881,7 @@ class MultiPersonVoiceLockTests(unittest.TestCase):
             patch.object(config_manager, "load_api_keys", side_effect=lambda: dict(self.cfg_state)),
             patch.object(config_manager, "save_voice_lock_enabled", side_effect=lambda v: self.cfg_state.__setitem__("voice_lock_enabled", bool(v))),
             patch.object(config_manager, "save_voice_lock_sensitivity", side_effect=lambda v: self.cfg_state.__setitem__("voice_lock_sensitivity", v)),
+            patch.object(speaker_engine, "is_vad_ready", return_value=False),
         ]
         for p in self._patches:
             p.start()
@@ -996,6 +998,38 @@ class MultiPersonVoiceLockTests(unittest.TestCase):
             svc.feed(b, emitted.append)
         svc._drain()
         self.assertEqual(emitted, [])
+        self.assertIsNone(svc._lease.active_speaker(self.clock.now()))
+        svc.stop()
+
+    def test_ambiguous_multi_speaker_full_utterance_revokes_active_lease(self) -> None:
+        from core.security.person_store import Role
+        from core.security.voice_gate import Verify, VerifyOutcome
+
+        self.person_store.set_voice("owner", [OWNER_VEC])
+        alex = self.person_store.upsert_person("Alex", Role.GUEST)
+        self.person_store.set_voice(alex.person_id, [STRANGER_VEC], name="Alex", role=Role.GUEST)
+        svc = self._make(enabled=True)
+
+        # Grant active owner lease via unambiguous full utterance.
+        clip = np.concatenate(tone_blocks(0.9, 300.0))
+        outcome, match, _score, _thr, second_best, _idx = svc._evaluate_verify(
+            Verify(pcm=clip, speech_s=0.9, checkpoint_idx=0, final=True)
+        )
+        self.assertEqual(outcome, VerifyOutcome.ACCEPT)
+        self.assertEqual(match.person_id, "owner")
+        self.assertIsNotNone(svc._lease.active_speaker(self.clock.now()))
+        self.assertLess(second_best, 0.1)
+
+        # Next full utterance sits nearly equidistant between owner and guest (< 0.05 margin).
+        # Owner still wins (> accept 0.46), so utterance is accepted, but stale lease is revoked.
+        ambiguous_vec = np.array([0.72, 0.69, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32)
+        svc._get_embedder().embed = lambda _pcm, _sr: ambiguous_vec  # type: ignore[attr-defined]
+        outcome, match, score, _thr, second_best, _idx = svc._evaluate_verify(
+            Verify(pcm=clip, speech_s=0.9, checkpoint_idx=0, final=True)
+        )
+        self.assertEqual(outcome, VerifyOutcome.ACCEPT)
+        self.assertEqual(match.person_id, "owner")
+        self.assertLess(score - second_best, 0.05)
         self.assertIsNone(svc._lease.active_speaker(self.clock.now()))
         svc.stop()
 

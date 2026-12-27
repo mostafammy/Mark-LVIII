@@ -358,7 +358,8 @@ class VoiceLockService:
 
         if best_match is not None and score >= policy.accept:
             self._set_speaker(best_match)
-            self._lease.grant(best_match, now=now, second_best_score=second_best)
+            if not self._lease.grant(best_match, now=now, second_best_score=second_best):
+                self._lease.revoke()
             with self._state_lock:
                 self._last_reject_info = None
                 self._last_reject_speech_s = 0.0
