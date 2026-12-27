@@ -15,16 +15,13 @@ os.environ.setdefault("JARVIS_NO_AUTOSTART", "1")
 from PyQt6.QtWidgets import QApplication
 
 from core.security.sensitivity import Sensitivity
+from core.security.voice_enrollment import ENROLL_PROMPTS
 
 
 class FakeEnrollmentSession:
     """In-memory EnrollmentSession test double."""
 
-    prompts = (
-        "Jarvis, check my schedule and open my workspace.",
-        "Jarvis, what is the weather like this afternoon?",
-        "Jarvis, remind me to call home at seven tonight.",
-    )
+    prompts = ENROLL_PROMPTS
 
     def __init__(self, service: FakeVoiceLockService, *, level_value: float = 0.42) -> None:
         self._service = service
@@ -57,7 +54,7 @@ class FakeEnrollmentSession:
                 self.step += 1
             return ok, msg
         self.step += 1
-        return True, f"Sample {self.step}/3 captured."
+        return True, f"Sample {self.step}/{len(self.prompts)} captured."
 
     def retry_step(self) -> None:
         self.retried += 1
@@ -90,12 +87,14 @@ class FakeVoiceLockService:
         ready: bool = True,
         enrolled: bool = False,
         active: bool = False,
+        needs_model_upgrade: bool = False,
         sensitivity: Sensitivity = Sensitivity.BALANCED,
     ) -> None:
         self._installed = installed
         self._ready = ready
         self._enrolled = enrolled
         self._active = active
+        self._needs_model_upgrade = needs_model_upgrade
         self._sensitivity = sensitivity
         self.enrolling = False
         self.enabled_calls: list[bool] = []
@@ -110,6 +109,7 @@ class FakeVoiceLockService:
             "enrolled": self._enrolled,
             "enabled": bool(self._active and self._ready and self._enrolled),
             "active": bool(self._active),
+            "needs_model_upgrade": bool(self._needs_model_upgrade),
             "sensitivity": self._sensitivity.value,
         }
 
@@ -226,17 +226,13 @@ class VoiceLockOverlayTests(unittest.TestCase):
     def test_prompts_match_spec_copy(self) -> None:
         from gui.voice_lock_overlay import VoiceLockOverlay
 
-        expected = (
-            "Jarvis, check my schedule and open my workspace.",
-            "Jarvis, what is the weather like this afternoon?",
-            "Jarvis, remind me to call home at seven tonight.",
-        )
-        self.assertEqual(tuple(VoiceLockOverlay.PROMPTS), expected)
+        self.assertEqual(len(ENROLL_PROMPTS), 5)
+        self.assertEqual(tuple(VoiceLockOverlay.PROMPTS), ENROLL_PROMPTS)
 
         svc = FakeVoiceLockService(installed=True, ready=True, enrolled=False, active=False)
         ov = VoiceLockOverlay(svc)
         try:
-            self.assertIn(expected[0], ov._prompt_lbl.text())
+            self.assertIn(ENROLL_PROMPTS[0], ov._prompt_lbl.text())
         finally:
             ov.deleteLater()
 
@@ -281,7 +277,8 @@ class VoiceLockOverlayTests(unittest.TestCase):
         ov.show()
         self._app.processEvents()
         try:
-            for step_idx in range(3):
+            total = len(VoiceLockOverlay.PROMPTS)
+            for step_idx in range(total):
                 self.assertIn(VoiceLockOverlay.PROMPTS[step_idx], ov._prompt_lbl.text())
                 ov._record_btn.click()
                 done = _pump_until(
@@ -520,6 +517,129 @@ class VoiceLockOverlayTests(unittest.TestCase):
             sess = svc.sessions[-1]
             self.assertEqual(sess.flushed, 1)
             self.assertEqual(sess.call_order[:2], ["flush_input", "capture_step"])
+        finally:
+            ov.hide()
+            ov.deleteLater()
+
+    def test_legacy_model_upgrade_status_and_overlay_banner(self) -> None:
+        from gui.theme import C
+        from gui.voice_lock_overlay import VoiceLockOverlay
+
+        # Not-ready + needs_model_upgrade -> upgrade banner + button
+        svc = FakeVoiceLockService(
+            installed=True,
+            ready=False,
+            enrolled=False,
+            active=False,
+            needs_model_upgrade=True,
+        )
+        ov = VoiceLockOverlay(svc)
+        ov.show()
+        self._app.processEvents()
+        try:
+            self.assertIn("UPGRADE AVAILABLE", ov._status_lbl.text())
+            self.assertIn(C.AMB, ov._status_lbl.styleSheet())
+            self.assertTrue(ov._install_btn.isVisible())
+            self.assertTrue(ov._install_btn.isEnabled())
+            self.assertEqual(ov._install_btn.text(), "UPGRADE & RE-ENROLL (~28 MB)")
+        finally:
+            ov.hide()
+            ov.deleteLater()
+
+        # Ready + needs_model_upgrade (legacy file still present) -> still shows upgrade banner
+        svc_ready_legacy = FakeVoiceLockService(
+            installed=True,
+            ready=True,
+            enrolled=True,
+            active=False,
+            needs_model_upgrade=True,
+        )
+        ov_legacy = VoiceLockOverlay(svc_ready_legacy)
+        ov_legacy.show()
+        self._app.processEvents()
+        try:
+            self.assertIn("UPGRADE AVAILABLE", ov_legacy._status_lbl.text())
+            self.assertIn(C.AMB, ov_legacy._status_lbl.styleSheet())
+            self.assertTrue(ov_legacy._install_btn.isVisible())
+            self.assertEqual(ov_legacy._install_btn.text(), "UPGRADE & RE-ENROLL (~28 MB)")
+        finally:
+            ov_legacy.hide()
+            ov_legacy.deleteLater()
+
+        # Standard not-installed (needs_model_upgrade=False) keeps NOT INSTALLED
+        svc_new = FakeVoiceLockService(
+            installed=False,
+            ready=False,
+            enrolled=False,
+            active=False,
+            needs_model_upgrade=False,
+        )
+        ov_new = VoiceLockOverlay(svc_new)
+        ov_new.show()
+        self._app.processEvents()
+        try:
+            self.assertIn("NOT INSTALLED", ov_new._status_lbl.text())
+            self.assertTrue(ov_new._install_btn.isVisible())
+            self.assertEqual(ov_new._install_btn.text(), "INSTALL & DOWNLOAD (~28 MB)")
+        finally:
+            ov_new.hide()
+            ov_new.deleteLater()
+
+        # Non-owner enrollment-only mode hides upgrade banner/install button
+        ov_guest = VoiceLockOverlay(
+            svc,
+            target_person={"person_id": "alex", "name": "Alex", "role": "guest"},
+        )
+        ov_guest.show()
+        self._app.processEvents()
+        try:
+            self.assertNotIn("UPGRADE AVAILABLE", ov_guest._status_lbl.text())
+            self.assertTrue(ov_guest._install_btn.isHidden())
+        finally:
+            ov_guest.hide()
+            ov_guest.deleteLater()
+
+    def test_overlay_renders_dynamic_five_step_enrollment(self) -> None:
+        from gui.voice_lock_overlay import VoiceLockOverlay
+
+        svc = FakeVoiceLockService(installed=True, ready=True, enrolled=False, active=False)
+        ov = VoiceLockOverlay(svc)
+        ov.show()
+        self._app.processEvents()
+        try:
+            finish_calls = 0
+            orig_begin = svc.begin_enrollment
+
+            def tracked_begin():
+                sess = orig_begin()
+                orig_finish = sess.finish
+
+                def tracked_finish():
+                    nonlocal finish_calls
+                    finish_calls += 1
+                    return orig_finish()
+
+                sess.finish = tracked_finish  # type: ignore[method-assign]
+                return sess
+
+            svc.begin_enrollment = tracked_begin  # type: ignore[method-assign]
+
+            self.assertEqual(ov._step_lbl.text(), "STEP 1/5")
+            for idx in range(5):
+                self.assertEqual(ov._step_lbl.text(), f"STEP {idx + 1}/5")
+                self.assertIn(ENROLL_PROMPTS[idx], ov._prompt_lbl.text())
+                ov._record_btn.click()
+                done = _pump_until(
+                    self._app,
+                    lambda i=idx: not ov._busy and (ov._session is None or ov._session.step == i + 1),
+                )
+                self.assertTrue(done, f"Step {idx + 1}/5 did not complete")
+                if idx < 4:
+                    self.assertEqual(finish_calls, 0)
+
+            self.assertEqual(finish_calls, 1)
+            self.assertIsNone(ov._session)
+            self.assertTrue(svc.status()["enrolled"])
         finally:
             ov.hide()
             ov.deleteLater()

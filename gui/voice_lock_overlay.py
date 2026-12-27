@@ -17,6 +17,7 @@ from PyQt6.QtWidgets import (
 )
 
 from core.security.sensitivity import Sensitivity
+from core.security.voice_enrollment import ENROLL_PROMPTS
 from gui.overlays import _HudOverlay, _framed
 from gui.style import btn_css, hud_font, make_selectable
 from gui.theme import C
@@ -26,11 +27,7 @@ class VoiceLockOverlay(_HudOverlay):
     """Floating modal for installing, enrolling, and configuring Voice Lock."""
 
     _OW = 460
-    PROMPTS: tuple[str, str, str] = (
-        "Jarvis, check my schedule and open my workspace.",
-        "Jarvis, what is the weather like this afternoon?",
-        "Jarvis, remind me to call home at seven tonight.",
-    )
+    PROMPTS: tuple[str, ...] = ENROLL_PROMPTS
 
     _progress = pyqtSignal(str)
     _step_done = pyqtSignal(object, bool, str)
@@ -108,7 +105,7 @@ class VoiceLockOverlay(_HudOverlay):
         self._status_lbl.setStyleSheet(f"color: {C.TEXT}; background: transparent;")
         lay.addWidget(self._status_lbl)
 
-        self._install_btn = QPushButton("INSTALL & DOWNLOAD (~25 MB)")
+        self._install_btn = QPushButton("INSTALL & DOWNLOAD (~28 MB)")
         self._install_btn.setFixedHeight(32)
         self._install_btn.setFont(hud_font(9, QFont.Weight.Bold))
         self._install_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -170,7 +167,7 @@ class VoiceLockOverlay(_HudOverlay):
         hdr_row.addWidget(enroll_title)
         hdr_row.addStretch()
 
-        self._step_lbl = QLabel("STEP 1/3")
+        self._step_lbl = QLabel(f"STEP 1/{len(self.PROMPTS)}")
         self._step_lbl.setFont(hud_font(8, QFont.Weight.Bold))
         self._step_lbl.setStyleSheet(f"color: {C.TEXT_DIM}; border: none; background: transparent;")
         hdr_row.addWidget(self._step_lbl)
@@ -255,6 +252,11 @@ class VoiceLockOverlay(_HudOverlay):
 
         lay.addLayout(bottom)
 
+    def _prompts(self) -> tuple[str, ...]:
+        if self._session is not None and getattr(self._session, "prompts", None):
+            return tuple(self._session.prompts)
+        return self.PROMPTS
+
     def _set_feedback(self, text: str, color: str | None = None) -> None:
         self._feedback_lbl.setText(text)
         self._feedback_lbl.setStyleSheet(
@@ -267,9 +269,14 @@ class VoiceLockOverlay(_HudOverlay):
         enrolled = bool(st.get("enrolled"))
         active = bool(st.get("active"))
         enabled = bool(st.get("enabled"))
+        is_owner = self._target_person is None
+        needs_upgrade = bool(st.get("needs_model_upgrade")) and is_owner
         sens = str(st.get("sensitivity") or "balanced").lower()
 
-        if not ready:
+        if needs_upgrade:
+            self._status_lbl.setText("STATUS: UPGRADE AVAILABLE")
+            self._status_lbl.setStyleSheet(f"color: {C.AMB}; background: transparent;")
+        elif not ready:
             self._status_lbl.setText("STATUS: NOT INSTALLED")
             self._status_lbl.setStyleSheet(f"color: {C.ACC}; background: transparent;")
         elif not enrolled:
@@ -282,10 +289,14 @@ class VoiceLockOverlay(_HudOverlay):
             self._status_lbl.setText("STATUS: OFF")
             self._status_lbl.setStyleSheet(f"color: {C.TEXT_MED}; background: transparent;")
 
-        self._install_btn.setVisible((not ready) and self._target_person is None)
-        self._install_btn.setEnabled((not ready) and (not self._installing) and self._target_person is None)
+        show_install = is_owner and ((not ready) or needs_upgrade)
+        self._install_btn.setText(
+            "UPGRADE & RE-ENROLL (~28 MB)" if needs_upgrade else "INSTALL & DOWNLOAD (~28 MB)"
+        )
+        self._install_btn.setVisible(show_install)
+        self._install_btn.setEnabled(show_install and (not self._installing))
 
-        is_enroll_only = self._target_person is not None
+        is_enroll_only = not is_owner
         self._toggle_btn.setVisible(not is_enroll_only)
         self._sens_cap.setVisible(not is_enroll_only)
         self._sens_combo.setVisible(not is_enroll_only)
@@ -300,10 +311,12 @@ class VoiceLockOverlay(_HudOverlay):
         self._sens_combo.setCurrentIndex(sens_map.get(sens, 1))
         self._sens_combo.blockSignals(False)
 
+        prompts = self._prompts()
+        total = len(prompts)
         step = self._session.step if self._session is not None else 0
-        prompt_idx = min(max(int(step), 0), len(self.PROMPTS) - 1)
-        self._step_lbl.setText(f"STEP {min(step + 1, 3)}/3")
-        self._prompt_lbl.setText(f'"{self.PROMPTS[prompt_idx]}"')
+        prompt_idx = min(max(int(step), 0), max(total - 1, 0))
+        self._step_lbl.setText(f"STEP {min(step + 1, total)}/{total}")
+        self._prompt_lbl.setText(f'"{prompts[prompt_idx]}"' if prompts else "")
 
         self._record_btn.setEnabled(ready and (not self._busy) and (not self._installing))
         self._retry_btn.setEnabled(
@@ -341,7 +354,7 @@ class VoiceLockOverlay(_HudOverlay):
             return
         self._installing = True
         self._install_btn.setEnabled(False)
-        self._set_feedback("Installing sherpa-onnx & downloading speaker model (~25 MB)...", C.PRI)
+        self._set_feedback("Installing sherpa-onnx & downloading speaker model (~28 MB)...", C.PRI)
 
         def work() -> None:
             try:
@@ -426,13 +439,14 @@ class VoiceLockOverlay(_HudOverlay):
             session.flush_input()
         self._busy = True
         self._refresh_ui()
-        step_num = min(session.step + 1, len(self.PROMPTS))
-        self._set_feedback(f"Listening for phrase {step_num}/3 — speak clearly...", C.PRI)
+        total = len(self._prompts())
+        step_num = min(session.step + 1, total)
+        self._set_feedback(f"Listening for phrase {step_num}/{total} — speak clearly...", C.PRI)
 
         def work() -> None:
             try:
                 ok, msg = session.capture_step()
-                if ok and session.step >= len(self.PROMPTS):
+                if ok and session.step >= total:
                     self._progress.emit("Finalizing voiceprint...")
                     ok, msg = session.finish()
             except Exception as exc:
@@ -451,7 +465,7 @@ class VoiceLockOverlay(_HudOverlay):
             self._refresh_ui()
             return
 
-        if ok and self._session.step >= len(self.PROMPTS):
+        if ok and self._session.step >= len(self._prompts()):
             self._meter_timer.stop()
             self._meter.setValue(0)
             self._session = None
