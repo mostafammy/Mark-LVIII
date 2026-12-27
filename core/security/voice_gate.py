@@ -306,9 +306,16 @@ class VoiceGate:
             self._silence_samples = 0
             return
 
+        overflowed = (
+            self._max_buffer_samples > 0
+            and self._pending_gap_samples + n_samples > self._max_buffer_samples
+        )
         self._pending_gap_samples = self._append_bounded(
             self._pending_gap, self._pending_gap_samples, block, self._max_buffer_samples
         )
+        if overflowed:
+            self._speech_span.clear()
+            self._speech_span_samples = 0
         self._silence_samples += n_samples
 
     def _is_last_checkpoint(self) -> bool:

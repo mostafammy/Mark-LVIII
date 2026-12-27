@@ -373,6 +373,45 @@ class VoiceGateTests(unittest.TestCase):
         gate.open_now()
         self.assertEqual(spy.reset_calls, 2)
 
+    def test_pending_gap_overflow_clears_speech_span_preserving_contiguity(self) -> None:
+        gate = VoiceGate(
+            vad=EnergyVad(sample_rate=SAMPLE_RATE),
+            config=GateConfig(
+                sample_rate=SAMPLE_RATE,
+                verify_checkpoints_s=(0.75, 1.35, 2.00),
+                max_buffer_s=1.0,
+                end_silence_s=0.35,
+            ),
+        )
+        old_speech = speech(0.8, amplitude=9000)
+        long_silence = silence(1.2)
+        new_speech = speech(0.65, amplitude=5000)
+
+        ev0 = _feed(gate, old_speech)
+        self.assertEqual(len([e for e in ev0 if isinstance(e, Verify)]), 1)
+        self.assertEqual(gate.state, GateState.PENDING)
+
+        self.assertEqual(_feed(gate, long_silence), [])
+        self.assertEqual(gate.resolve(VerifyOutcome.DEFER), [])
+        self.assertEqual(gate.state, GateState.VERIFYING)
+
+        ev1 = _feed(gate, new_speech)
+        verifies1 = [e for e in ev1 if isinstance(e, Verify)]
+        self.assertEqual(len(verifies1), 1)
+        pcm = verifies1[0].pcm
+        self.assertLessEqual(int(np.max(np.abs(pcm))), 5000)
+
+        full_stream = np.concatenate(old_speech + long_silence + new_speech)
+        silence_end = len(old_speech + long_silence) * BLOCK_SIZE
+        matches_contiguous_slice = any(
+            np.array_equal(pcm, full_stream[end - len(pcm) : end])
+            for end in range(silence_end + BLOCK_SIZE, len(full_stream) + 1, BLOCK_SIZE)
+        )
+        self.assertTrue(
+            matches_contiguous_slice,
+            "Verify.pcm must be a strictly contiguous slice of the input stream",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
