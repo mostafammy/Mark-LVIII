@@ -170,9 +170,15 @@ class VadTests(unittest.TestCase):
             patch.object(speaker_engine, "is_vad_ready", return_value=True, create=True),
             patch.object(speaker_engine, "VAD_MODEL_PATH", "/tmp/corrupt.onnx", create=True),
             patch("core.security.vad.SileroVad", side_effect=RuntimeError("bad onnx")),
+            patch("builtins.print") as mock_print,
         ):
             vad = create_vad(sample_rate=SAMPLE_RATE)
         self.assertIsInstance(vad, AdaptiveEnergyVad)
+        mock_print.assert_called_once()
+        msg = str(mock_print.call_args[0][0])
+        self.assertIn("[Security]", msg)
+        self.assertIn("AdaptiveEnergyVad", msg)
+        self.assertIn("bad onnx", msg)
 
     def test_energy_vad_alias_supports_legacy_ema_alpha(self) -> None:
         self.assertIs(EnergyVad, AdaptiveEnergyVad)

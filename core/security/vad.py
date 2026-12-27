@@ -191,6 +191,6 @@ def create_vad(
     if callable(is_vad_ready) and target is not None and is_vad_ready(target):
         try:
             return SileroVad(target, sample_rate=sample_rate)
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"[Security] Silero VAD unavailable, falling back to AdaptiveEnergyVad: {exc}")
     return AdaptiveEnergyVad(sample_rate=sample_rate)
