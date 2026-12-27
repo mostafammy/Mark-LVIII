@@ -212,6 +212,15 @@ def save_voice_lock_sensitivity(value: str) -> None:
     _save_flag("voice_lock_sensitivity", Sensitivity.parse(raw).value)
 
 
+def get_voice_lock_debug() -> bool:
+    """Whether structured Voice Lock verification telemetry logging is enabled."""
+    return bool(load_api_keys().get("voice_lock_debug", False))
+
+
+def save_voice_lock_debug(enabled: bool) -> None:
+    _save_flag("voice_lock_debug", bool(enabled))
+
+
 HUD_STYLES = ("deck", "face", "core")
 
 
