@@ -25,6 +25,29 @@ class GateState(str, Enum):
     REJECTED = "rejected"
 
 
+class VerifyOutcome(str, Enum):
+    """Decision returned by speaker verification for a Verify event."""
+
+    ACCEPT = "accept"
+    DEFER = "defer"
+    REJECT = "reject"
+
+
+@dataclass(frozen=True)
+class GateConfig:
+    """Timing and buffer limits controlling VoiceGate transitions."""
+
+    sample_rate: int = 16000
+    preroll_s: float = 0.32
+    onset_s: float = 0.12
+    verify_checkpoints_s: tuple[float, ...] = (0.75, 1.35, 2.00)
+    min_s: float = 0.45
+    end_silence_s: float = 0.35
+    open_silence_s: float = 2.5
+    reject_silence_s: float = 0.45
+    max_buffer_s: float = 4.0
+
+
 @dataclass(frozen=True)
 class Forward:
     """Event requesting downstream forwarding of buffered or live blocks."""
@@ -37,6 +60,9 @@ class Verify:
     """Event requesting async speaker verification on accumulated PCM."""
 
     pcm: np.ndarray
+    speech_s: float = 0.0
+    checkpoint_idx: int = 0
+    final: bool = True
 
 
 @dataclass(frozen=True)
@@ -47,68 +73,129 @@ class Rejected:
 GateEvent = Union[Forward, Verify, Rejected]
 
 
+def _build_config(
+    config: GateConfig | None,
+    *,
+    sample_rate: int | None,
+    preroll_s: float | None,
+    onset_s: float | None,
+    verify_s: float | None,
+    min_s: float | None,
+    end_silence_s: float | None,
+    open_silence_s: float | None,
+    reject_silence_s: float | None,
+) -> GateConfig:
+    """Build an effective GateConfig from an explicit config or legacy kwargs."""
+    if config is not None:
+        return config
+    defaults = GateConfig()
+    return GateConfig(
+        sample_rate=defaults.sample_rate if sample_rate is None else int(sample_rate),
+        preroll_s=defaults.preroll_s if preroll_s is None else float(preroll_s),
+        onset_s=defaults.onset_s if onset_s is None else float(onset_s),
+        verify_checkpoints_s=(
+            defaults.verify_checkpoints_s if verify_s is None else (float(verify_s),)
+        ),
+        min_s=defaults.min_s if min_s is None else float(min_s),
+        end_silence_s=defaults.end_silence_s if end_silence_s is None else float(end_silence_s),
+        open_silence_s=defaults.open_silence_s if open_silence_s is None else float(open_silence_s),
+        reject_silence_s=(
+            defaults.reject_silence_s if reject_silence_s is None else float(reject_silence_s)
+        ),
+        max_buffer_s=defaults.max_buffer_s,
+    )
+
+
 class VoiceGate:
     """Sample-count-driven FSM gating microphone blocks per utterance.
 
-    Buffers pre-roll and speech during verification so accepted owner speech
-    forwards without clipping while rejected speech is dropped and blocked
-    until silence returns.
+    Buffers pre-roll and a contiguous speech span across progressive
+    verification checkpoints so accepted owner speech forwards without clipping
+    while rejected speech is dropped and blocked until silence returns.
     """
 
     def __init__(
         self,
         vad: VadDetector,
-        sample_rate: int = 16000,
-        preroll_s: float = 0.32,
-        onset_s: float = 0.16,
-        verify_s: float = 1.0,
-        min_s: float = 0.5,
-        end_silence_s: float = 0.4,
-        open_silence_s: float = 1.2,
-        reject_silence_s: float = 0.8,
+        sample_rate: int | None = None,
+        preroll_s: float | None = None,
+        onset_s: float | None = None,
+        verify_s: float | None = None,
+        min_s: float | None = None,
+        end_silence_s: float | None = None,
+        open_silence_s: float | None = None,
+        reject_silence_s: float | None = None,
+        config: GateConfig | None = None,
     ) -> None:
-        self._vad = vad
-        self._sample_rate = int(sample_rate)
-        self._preroll_samples = round(preroll_s * self._sample_rate)
-        self._onset_samples_threshold = round(onset_s * self._sample_rate)
-        self._verify_samples = round(verify_s * self._sample_rate)
-        self._min_samples = round(min_s * self._sample_rate)
-        self._end_silence_samples = round(end_silence_s * self._sample_rate)
-        self._open_silence_samples_threshold = round(open_silence_s * self._sample_rate)
-        self._reject_silence_samples_threshold = round(
-            reject_silence_s * self._sample_rate
+        cfg = _build_config(
+            config,
+            sample_rate=sample_rate,
+            preroll_s=preroll_s,
+            onset_s=onset_s,
+            verify_s=verify_s,
+            min_s=min_s,
+            end_silence_s=end_silence_s,
+            open_silence_s=open_silence_s,
+            reject_silence_s=reject_silence_s,
         )
+        if not cfg.verify_checkpoints_s:
+            raise ValueError("verify_checkpoints_s must not be empty")
+
+        self._vad = vad
+        self._config = cfg
+        self._sample_rate = int(cfg.sample_rate)
+        self._preroll_samples = round(cfg.preroll_s * self._sample_rate)
+        self._onset_samples_threshold = round(cfg.onset_s * self._sample_rate)
+        self._checkpoint_samples = tuple(
+            round(cp * self._sample_rate) for cp in cfg.verify_checkpoints_s
+        )
+        self._min_samples = round(cfg.min_s * self._sample_rate)
+        self._end_silence_samples = round(cfg.end_silence_s * self._sample_rate)
+        self._open_silence_samples_threshold = round(cfg.open_silence_s * self._sample_rate)
+        self._reject_silence_samples_threshold = round(cfg.reject_silence_s * self._sample_rate)
+        self._max_buffer_samples = round(cfg.max_buffer_s * self._sample_rate)
 
         self._state = GateState.IDLE
         self._preroll: deque[np.ndarray] = deque()
         self._preroll_sample_count = 0
         self._onset_blocks: list[np.ndarray] = []
         self._onset_samples = 0
-        self._buffer: list[np.ndarray] = []
-        self._verify_blocks: list[np.ndarray] = []
+        self._buffer: deque[np.ndarray] = deque()
+        self._buffer_samples = 0
+        self._speech_span: deque[np.ndarray] = deque()
+        self._speech_span_samples = 0
+        self._pending_gap: deque[np.ndarray] = deque()
+        self._pending_gap_samples = 0
         self._speech_samples = 0
         self._silence_samples = 0
         self._open_silence_samples = 0
         self._reject_silence_samples = 0
+        self._checkpoint_idx = 0
+        self._last_verify_final = False
 
     @property
     def state(self) -> GateState:
         """Current gate state."""
         return self._state
 
+    @property
+    def config(self) -> GateConfig:
+        """Resolved configuration for this gate."""
+        return self._config
+
     def reset(self) -> None:
-        """Reset state, timers, and all audio buffers to IDLE."""
+        """Reset state, timers, buffers, and VAD state to IDLE."""
         self._state = GateState.IDLE
         self._preroll.clear()
         self._preroll_sample_count = 0
         self._onset_blocks.clear()
         self._onset_samples = 0
-        self._buffer.clear()
-        self._verify_blocks.clear()
-        self._speech_samples = 0
-        self._silence_samples = 0
+        self._clear_utterance_buffers()
         self._open_silence_samples = 0
         self._reject_silence_samples = 0
+        vad_reset = getattr(self._vad, "reset", None)
+        if callable(vad_reset):
+            vad_reset()
 
     def open_now(self) -> None:
         """Force the gate OPEN immediately (e.g. face-unlock handoff)."""
@@ -126,34 +213,37 @@ class VoiceGate:
         if self._state == GateState.VERIFYING:
             return self._push_verifying(block, n_samples)
         if self._state == GateState.PENDING:
-            self._buffer.append(block)
-            return []
+            return self._push_pending(block, n_samples)
         if self._state == GateState.OPEN:
             return self._push_open(block, n_samples)
         return self._push_rejected(block, n_samples)
 
-    def resolve(self, accepted: bool) -> list[GateEvent]:
-        """Resolve an active PENDING verification as accepted or rejected."""
+    def resolve(self, outcome: VerifyOutcome | bool) -> list[GateEvent]:
+        """Resolve an active PENDING verification as accept, defer, or reject."""
         if self._state != GateState.PENDING:
             return []
 
-        if accepted:
+        if isinstance(outcome, bool):
+            resolved = VerifyOutcome.ACCEPT if outcome else VerifyOutcome.REJECT
+        else:
+            resolved = outcome
+
+        if resolved == VerifyOutcome.ACCEPT:
             blocks = list(self._buffer)
-            self._buffer.clear()
-            self._verify_blocks.clear()
-            self._speech_samples = 0
-            self._silence_samples = 0
+            self._clear_utterance_buffers()
             self._open_silence_samples = 0
             self._state = GateState.OPEN
             return [Forward(blocks=blocks)] if blocks else []
 
-        self._buffer.clear()
-        self._verify_blocks.clear()
-        self._speech_samples = 0
-        self._silence_samples = 0
-        self._reject_silence_samples = 0
-        self._state = GateState.REJECTED
-        return [Rejected()]
+        if resolved == VerifyOutcome.DEFER:
+            if self._last_verify_final or self._is_last_checkpoint():
+                return self._resolve_reject()
+            self._checkpoint_idx += 1
+            self._last_verify_final = False
+            self._state = GateState.VERIFYING
+            return []
+
+        return self._resolve_reject()
 
     def flush_on_release(self) -> list[GateEvent]:
         """Flush buffered utterance on push-to-talk release."""
@@ -162,22 +252,90 @@ class VoiceGate:
             return []
 
         if self._speech_samples >= self._min_samples:
-            return [self._enter_pending()]
+            return [self._enter_pending(final=True)]
 
         self.reset()
         return []
 
-    def _append_preroll(self, block: np.ndarray) -> None:
-        self._preroll.append(block)
-        self._preroll_sample_count += int(block.shape[0])
-        while self._preroll_sample_count > self._preroll_samples and self._preroll:
-            dropped = self._preroll.popleft()
-            self._preroll_sample_count -= int(dropped.shape[0])
+    def _clear_utterance_buffers(self) -> None:
+        self._buffer.clear()
+        self._buffer_samples = 0
+        self._speech_span.clear()
+        self._speech_span_samples = 0
+        self._pending_gap.clear()
+        self._pending_gap_samples = 0
+        self._speech_samples = 0
+        self._silence_samples = 0
+        self._checkpoint_idx = 0
+        self._last_verify_final = False
 
-    def _enter_pending(self) -> Verify:
-        pcm = np.concatenate(self._verify_blocks if self._verify_blocks else self._buffer)
+    def _append_bounded(
+        self,
+        buf: deque[np.ndarray],
+        current_samples: int,
+        block: np.ndarray,
+        limit: int,
+    ) -> int:
+        buf.append(block)
+        current_samples += int(block.shape[0])
+        while limit > 0 and current_samples > limit and buf:
+            dropped = buf.popleft()
+            current_samples -= int(dropped.shape[0])
+        return current_samples
+
+    def _append_preroll(self, block: np.ndarray) -> None:
+        self._preroll_sample_count = self._append_bounded(
+            self._preroll, self._preroll_sample_count, block, self._preroll_samples
+        )
+
+    def _record_speech_span(self, block: np.ndarray, n_samples: int, is_speech: bool) -> None:
+        if is_speech:
+            while self._pending_gap:
+                gap_block = self._pending_gap.popleft()
+                self._pending_gap_samples -= int(gap_block.shape[0])
+                self._speech_span_samples = self._append_bounded(
+                    self._speech_span,
+                    self._speech_span_samples,
+                    gap_block,
+                    self._max_buffer_samples,
+                )
+            self._speech_span_samples = self._append_bounded(
+                self._speech_span, self._speech_span_samples, block, self._max_buffer_samples
+            )
+            self._speech_samples += n_samples
+            self._silence_samples = 0
+            return
+
+        self._pending_gap_samples = self._append_bounded(
+            self._pending_gap, self._pending_gap_samples, block, self._max_buffer_samples
+        )
+        self._silence_samples += n_samples
+
+    def _is_last_checkpoint(self) -> bool:
+        return self._checkpoint_idx >= len(self._checkpoint_samples) - 1
+
+    def _checkpoint_due(self) -> bool:
+        if self._checkpoint_idx >= len(self._checkpoint_samples):
+            return False
+        return self._speech_samples >= self._checkpoint_samples[self._checkpoint_idx]
+
+    def _enter_pending(self, *, final: bool) -> Verify:
+        source = self._speech_span if self._speech_span else self._buffer
+        pcm = np.concatenate(list(source))
         self._state = GateState.PENDING
-        return Verify(pcm=pcm)
+        self._last_verify_final = final
+        return Verify(
+            pcm=pcm,
+            speech_s=self._speech_samples / self._sample_rate,
+            checkpoint_idx=self._checkpoint_idx,
+            final=final,
+        )
+
+    def _resolve_reject(self) -> list[GateEvent]:
+        self._clear_utterance_buffers()
+        self._reject_silence_samples = 0
+        self._state = GateState.REJECTED
+        return [Rejected()]
 
     def _push_idle(self, block: np.ndarray, n_samples: int) -> list[GateEvent]:
         if not self._vad.is_speech(block):
@@ -194,38 +352,57 @@ class VoiceGate:
         if self._onset_samples < self._onset_samples_threshold:
             return []
 
-        self._buffer = list(self._preroll) + self._onset_blocks
-        self._verify_blocks = list(self._onset_blocks)
+        self._clear_utterance_buffers()
+        for preroll_block in self._preroll:
+            self._buffer_samples = self._append_bounded(
+                self._buffer, self._buffer_samples, preroll_block, self._max_buffer_samples
+            )
+        for onset_block in self._onset_blocks:
+            self._buffer_samples = self._append_bounded(
+                self._buffer, self._buffer_samples, onset_block, self._max_buffer_samples
+            )
+            self._speech_span_samples = self._append_bounded(
+                self._speech_span,
+                self._speech_span_samples,
+                onset_block,
+                self._max_buffer_samples,
+            )
         self._preroll.clear()
         self._preroll_sample_count = 0
         self._speech_samples = self._onset_samples
         self._onset_blocks.clear()
         self._onset_samples = 0
-        self._silence_samples = 0
         self._state = GateState.VERIFYING
 
-        if self._speech_samples >= self._verify_samples:
-            return [self._enter_pending()]
+        if self._checkpoint_due():
+            return [self._enter_pending(final=self._is_last_checkpoint())]
         return []
 
     def _push_verifying(self, block: np.ndarray, n_samples: int) -> list[GateEvent]:
-        self._buffer.append(block)
-        if self._vad.is_speech(block):
-            self._verify_blocks.append(block)
-            self._speech_samples += n_samples
-            self._silence_samples = 0
-            if self._speech_samples >= self._verify_samples:
-                return [self._enter_pending()]
+        self._buffer_samples = self._append_bounded(
+            self._buffer, self._buffer_samples, block, self._max_buffer_samples
+        )
+        is_speech = self._vad.is_speech(block)
+        self._record_speech_span(block, n_samples, is_speech)
+
+        if is_speech:
+            if self._checkpoint_due():
+                return [self._enter_pending(final=self._is_last_checkpoint())]
             return []
 
-        self._silence_samples += n_samples
         if self._silence_samples < self._end_silence_samples:
             return []
-
         if self._speech_samples >= self._min_samples:
-            return [self._enter_pending()]
+            return [self._enter_pending(final=True)]
 
         self.reset()
+        return []
+
+    def _push_pending(self, block: np.ndarray, n_samples: int) -> list[GateEvent]:
+        self._buffer_samples = self._append_bounded(
+            self._buffer, self._buffer_samples, block, self._max_buffer_samples
+        )
+        self._record_speech_span(block, n_samples, self._vad.is_speech(block))
         return []
 
     def _push_open(self, block: np.ndarray, n_samples: int) -> list[GateEvent]:

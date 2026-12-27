@@ -10,9 +10,11 @@ import numpy as np
 from core.security.voice_gate import (
     EnergyVad,
     Forward,
+    GateConfig,
     GateState,
     Rejected,
     Verify,
+    VerifyOutcome,
     VoiceGate,
 )
 
@@ -45,7 +47,16 @@ def _feed(gate: VoiceGate, blocks: list[np.ndarray]) -> list[object]:
 class VoiceGateTests(unittest.TestCase):
     def setUp(self) -> None:
         self.vad = EnergyVad(sample_rate=SAMPLE_RATE)
-        self.gate = VoiceGate(vad=self.vad, sample_rate=SAMPLE_RATE)
+        self.gate = VoiceGate(
+            vad=self.vad,
+            sample_rate=SAMPLE_RATE,
+            onset_s=0.16,
+            verify_s=1.0,
+            min_s=0.5,
+            end_silence_s=0.4,
+            open_silence_s=1.2,
+            reject_silence_s=0.8,
+        )
 
     def test_silence_produces_no_events(self) -> None:
         events = _feed(self.gate, silence(3.0))
@@ -209,6 +220,158 @@ class VoiceGateTests(unittest.TestCase):
         self.assertEqual(len(resolved[0].blocks), len(expected_forward))
         for got, exp in zip(resolved[0].blocks, expected_forward):
             self.assertTrue(np.array_equal(got, exp))
+
+    def test_verify_emits_contiguous_speech_span_preserving_short_dips(self) -> None:
+        gate = VoiceGate(
+            vad=EnergyVad(sample_rate=SAMPLE_RATE),
+            config=GateConfig(
+                sample_rate=SAMPLE_RATE,
+                verify_checkpoints_s=(0.8,),
+                end_silence_s=0.35,
+            ),
+        )
+        part1 = speech(0.4)
+        dip = silence(0.15)
+        part2 = speech(0.45)
+
+        events = _feed(gate, part1 + dip + part2)
+        verifies = [e for e in events if isinstance(e, Verify)]
+        self.assertEqual(len(verifies), 1)
+        expected_min_samples = sum(len(b) for b in part1 + dip)
+        self.assertGreater(len(verifies[0].pcm), expected_min_samples)
+        # Verify the silent dip is intact in the emitted contiguous PCM span.
+        dip_start = sum(len(b) for b in part1)
+        dip_len = sum(len(b) for b in dip)
+        dip_slice = verifies[0].pcm[dip_start : dip_start + dip_len]
+        self.assertEqual(int(np.max(np.abs(dip_slice))), 0)
+
+    def test_progressive_defer_keeps_buffering_until_accept(self) -> None:
+        gate = VoiceGate(
+            vad=EnergyVad(sample_rate=SAMPLE_RATE),
+            config=GateConfig(
+                sample_rate=SAMPLE_RATE,
+                verify_checkpoints_s=(0.75, 1.35, 2.00),
+            ),
+        )
+        preroll = silence(0.32)
+        first = speech(0.8)
+        second = speech(0.65)
+
+        _feed(gate, preroll)
+        ev0 = _feed(gate, first)
+        verifies0 = [e for e in ev0 if isinstance(e, Verify)]
+        self.assertEqual(len(verifies0), 1)
+        self.assertEqual(verifies0[0].checkpoint_idx, 0)
+        self.assertFalse(verifies0[0].final)
+        self.assertGreaterEqual(verifies0[0].speech_s, 0.75)
+        self.assertEqual(gate.state, GateState.PENDING)
+
+        self.assertEqual(gate.resolve(VerifyOutcome.DEFER), [])
+        self.assertEqual(gate.state, GateState.VERIFYING)
+
+        ev1 = _feed(gate, second)
+        verifies1 = [e for e in ev1 if isinstance(e, Verify)]
+        self.assertEqual(len(verifies1), 1)
+        self.assertEqual(verifies1[0].checkpoint_idx, 1)
+        self.assertFalse(verifies1[0].final)
+        self.assertGreater(len(verifies1[0].pcm), len(verifies0[0].pcm))
+
+        resolved = gate.resolve(VerifyOutcome.ACCEPT)
+        self.assertEqual(gate.state, GateState.OPEN)
+        self.assertEqual(len(resolved), 1)
+        self.assertIsInstance(resolved[0], Forward)
+        expected_forward = preroll + first + second
+        self.assertEqual(len(resolved[0].blocks), len(expected_forward))
+        for got, exp in zip(resolved[0].blocks, expected_forward):
+            self.assertTrue(np.array_equal(got, exp))
+
+    def test_progressive_defer_on_final_checkpoint_becomes_reject(self) -> None:
+        gate = VoiceGate(
+            vad=EnergyVad(sample_rate=SAMPLE_RATE),
+            config=GateConfig(
+                sample_rate=SAMPLE_RATE,
+                verify_checkpoints_s=(0.75, 1.35, 2.00),
+            ),
+        )
+        ev0 = _feed(gate, speech(0.8))
+        self.assertEqual(len([e for e in ev0 if isinstance(e, Verify)]), 1)
+        self.assertEqual(gate.resolve(VerifyOutcome.DEFER), [])
+
+        ev1 = _feed(gate, speech(0.65))
+        self.assertEqual(len([e for e in ev1 if isinstance(e, Verify)]), 1)
+        self.assertEqual(gate.resolve(VerifyOutcome.DEFER), [])
+
+        ev2 = _feed(gate, speech(0.7))
+        verifies2 = [e for e in ev2 if isinstance(e, Verify)]
+        self.assertEqual(len(verifies2), 1)
+        self.assertEqual(verifies2[0].checkpoint_idx, 2)
+        self.assertTrue(verifies2[0].final)
+
+        self.assertEqual(gate.resolve(VerifyOutcome.DEFER), [Rejected()])
+        self.assertEqual(gate.state, GateState.REJECTED)
+
+    def test_hard_reject_at_first_checkpoint_drops_immediately(self) -> None:
+        gate = VoiceGate(
+            vad=EnergyVad(sample_rate=SAMPLE_RATE),
+            config=GateConfig(
+                sample_rate=SAMPLE_RATE,
+                verify_checkpoints_s=(0.75, 1.35, 2.00),
+            ),
+        )
+        ev0 = _feed(gate, speech(0.8))
+        verifies0 = [e for e in ev0 if isinstance(e, Verify)]
+        self.assertEqual(len(verifies0), 1)
+        self.assertEqual(verifies0[0].checkpoint_idx, 0)
+        self.assertFalse(verifies0[0].final)
+
+        self.assertEqual(gate.resolve(VerifyOutcome.REJECT), [Rejected()])
+        self.assertEqual(gate.state, GateState.REJECTED)
+        self.assertEqual(_feed(gate, speech(1.0)), [])
+        self.assertEqual(gate.state, GateState.REJECTED)
+
+    def test_end_silence_and_ptt_release_emit_final_verify(self) -> None:
+        gate = VoiceGate(
+            vad=EnergyVad(sample_rate=SAMPLE_RATE),
+            config=GateConfig(
+                sample_rate=SAMPLE_RATE,
+                verify_checkpoints_s=(0.75, 1.35, 2.00),
+                min_s=0.45,
+                end_silence_s=0.35,
+            ),
+        )
+        ev_end = _feed(gate, speech(0.55) + silence(0.4))
+        verifies_end = [e for e in ev_end if isinstance(e, Verify)]
+        self.assertEqual(len(verifies_end), 1)
+        self.assertTrue(verifies_end[0].final)
+        self.assertEqual(gate.resolve(VerifyOutcome.DEFER), [Rejected()])
+        self.assertEqual(gate.state, GateState.REJECTED)
+
+        gate.reset()
+        _feed(gate, speech(0.55))
+        ev_ptt = gate.flush_on_release()
+        verifies_ptt = [e for e in ev_ptt if isinstance(e, Verify)]
+        self.assertEqual(len(verifies_ptt), 1)
+        self.assertTrue(verifies_ptt[0].final)
+        self.assertEqual(gate.resolve(VerifyOutcome.DEFER), [Rejected()])
+        self.assertEqual(gate.state, GateState.REJECTED)
+
+    def test_reset_calls_vad_reset(self) -> None:
+        class SpyVad:
+            def __init__(self) -> None:
+                self.reset_calls = 0
+
+            def is_speech(self, block: np.ndarray) -> bool:
+                return False
+
+            def reset(self) -> None:
+                self.reset_calls += 1
+
+        spy = SpyVad()
+        gate = VoiceGate(vad=spy, sample_rate=SAMPLE_RATE)
+        gate.reset()
+        self.assertEqual(spy.reset_calls, 1)
+        gate.open_now()
+        self.assertEqual(spy.reset_calls, 2)
 
 
 if __name__ == "__main__":
