@@ -1,5 +1,22 @@
 MARK 58 — JARVIS
 Copyright (c) 2026 FatihMakes
+Upstream Repository: https://github.com/FatihMakes/Mark-LVIII
+
+Modifications and extensions in this fork:
+Copyright (c) 2026 Mostafa Yaser (@mostafammy)
+Fork Repository: https://github.com/mostafammy/Mark-LVIII
+Summary of modifications (per CC BY-NC 4.0 Section 3(a)(1)(b)):
+  - Local biometric owner security: Face Lock (YuNet/SFace), Voice Lock
+    (WeSpeaker ResNet34-LM + Silero VAD + bounded energy fallback, unified
+    DSP conditioning, progressive multi-stage VoiceGate, 5-step bilingual
+    EN/AR enrollment, role-safe conversational SpeakerLease, debug telemetry).
+  - Multi-person RBAC profiles (Owner / Trusted / Guest), default-deny tool
+    allowlist, atomic 0600 storage, and PIN-protected security UI overlays.
+  - macOS native tooling: Contacts, Apple Calendar/Notes/Mail, Shortcuts,
+    Reminders/launchd sync, Spotlight & Trash undo, verified iMessage/WhatsApp/
+    Telegram transports, global Quartz Push-to-Talk, multi-monitor AX window
+    tiling, macOS Keychain secretstore key, and live TCC permission probes.
+  - Async TTS voice preview cache, UI enhancements, and 446-test suite.
 
 Licensed under the Creative Commons Attribution-NonCommercial 4.0
 International License (CC BY-NC 4.0). Commercial use is not permitted.

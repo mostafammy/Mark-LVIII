@@ -1,6 +1,8 @@
 # ⚙️ MARK LVIII (58)
 ### The Ultimate Cross-Platform Personal AI Assistant — By FatihMakes
 
+> **Extended Fork by Mostafa Yaser ([@mostafammy](https://github.com/mostafammy))** — adds local biometric security (**Face Lock** + **Voice Lock** with WeSpeaker ResNet34-LM, Silero VAD, and bilingual English/Arabic enrollment), **multi-person RBAC** (`Owner` / `Trusted` / `Guest`), and **native macOS tools & verified messaging**. Built on upstream [FatihMakes/Mark-LVIII](https://github.com/FatihMakes/Mark-LVIII).
+
 > 📺 **[Watch the full setup video on YouTube](https://www.youtube.com/@FatihMakes)**
 
 A real-time voice AI that can hear, see, speak, and control your computer — on any OS. Supports Windows, macOS, and Linux. Built on the Gemini Live API for native audio streaming, delivering zero subscriptions and total digital autonomy.
@@ -37,6 +39,109 @@ seen you, with your own **PIN** as the way back in.
 
 **Nothing heavy is added.** Three small packages for the Academy plugins (`sgp4`,
 `babel`, `av`); the face and hand models the camera plugins need ship in `models/`.
+
+---
+
+## Mostafa Yaser Fork Extensions
+
+> Turns Mark LVIII into a macOS-first, multi-user personal assistant that recognizes who is speaking (in English or Arabic), enforces role-based tool permissions in code, and drives native Apple apps with verified outcomes.
+
+### Why It Matters
+- **Fewer false voice rejections without weakening security:** Replaces hard-spliced short audio chunks and energy-only VAD with unified DSP conditioning, neural speech detection (`silero_vad.onnx`), a Large-Margin speaker model (`wespeaker_en_voxceleb_resnet34_LM`), and progressive multi-stage checks.
+- **Natural bilingual familiarity with safe guest sharing:** Supports optional Arabic enrollment alongside English with zero English regression, while enforcing default-deny tool allowlists for `Guest` users in Python before any tool executes.
+- **Deep macOS native workflows:** Integrates directly with Contacts, Calendar, Notes, Mail, Reminders, Shortcuts, Spotlight, Trash undo, multi-monitor Accessibility window tiling, global Quartz Push-to-Talk, and verified messaging transports.
+
+### How It Works
+
+```mermaid
+flowchart TD
+    subgraph Audio["Microphone Pipeline (main.py)"]
+        MIC["Mic Stream (16 kHz)"] --> ECHO["EchoGuard (3-block tail exit)"]
+        ECHO --> DSP["audio_prep.py (DC + 60-90 Hz HPF)"]
+    end
+    subgraph Security["Biometric Verification (core/security/)"]
+        DSP --> VAD{"VadDetector"}
+        VAD -->|"silero_vad.onnx ready"| SIL["SileroVad"]
+        VAD -->|"missing or init error"| EN["AdaptiveEnergyVad (fallback)"]
+        SIL --> GATE["VoiceGate (0.75 / 1.35 / 2.00 s)"]
+        EN --> GATE
+        GATE --> EMB["SherpaSpeakerEmbedder (ResNet34-LM)"]
+        EMB --> LEASE["SpeakerLease (15 s) + PersonStore"]
+    end
+    subgraph Auth["Authorization & Face Cross-Check"]
+        LEASE --> CTX["IdentityContext"]
+        FACE["FaceLockService (YuNet / SFace)"] --> CTX
+        CTX --> POL["ToolAccessPolicy (default-deny Guest)"]
+    end
+    GATE -->|"borderline or 2x hard reject"| FACE
+```
+
+Microphone audio passes through a 3-block `EchoGuard` tail check before entering `VoiceGate` (`core/security/voice_gate.py`). `create_vad()` selects `SileroVad` (`silero_vad.onnx`) when installed and falls back with a `[Security]` diagnostic log to the bounded `AdaptiveEnergyVad` if the model is missing or fails to load. `SherpaSpeakerEmbedder` applies identical DC removal, 60–90 Hz raised-cosine high-pass filtering, and boundary-only trimming (`core/security/audio_prep.py`) during both enrollment and live verification. Matched speakers update `IdentityContext` and grant a role-safe 15 s `SpeakerLease`; every tool call passes through `ToolAccessPolicy` (`core/security/access_policy.py`) before execution. On voice rejection, borderline scores only cross-check Face Lock with `lock_on_empty=False` so leaning back in dim light never triggers a false lockout.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Idle
+    Idle --> Verifying: "speech onset (>= 0.12 s)"
+    Verifying --> Pending: "checkpoint (0.75 / 1.35 / 2.00 s) or end"
+    Pending --> Verifying: "DEFER (non-final, score >= hard_reject)"
+    Pending --> Open: "ACCEPT (full or valid short lease)"
+    Pending --> Rejected: "REJECT (score < hard_reject or final miss)"
+    Open --> Idle: "silence (>= 2.5 s) or speaking reset"
+    Rejected --> Idle: "silence (>= 0.45 s)"
+```
+
+`VoiceGate` buffers a **contiguous** `_speech_span` (preserving brief intra-word dips instead of splicing isolated VAD chunks). If an early checkpoint (`0.75 s` or `1.35 s`) lands between `hard_reject` and `accept`, the gate emits `VerifyOutcome.DEFER`, keeps buffering, and re-scores on the fuller utterance at the next checkpoint. `reset_gate(keep_lease=True)` clears stale gate buffers on `set_speaking(True)` transitions while preserving the active conversational lease; sleep, lock, and profile changes revoke the lease immediately.
+
+### Key Engineering Decisions
+
+| Decision | Rationale | Trade-off |
+|---|---|---|
+| `wespeaker_en_voxceleb_resnet34_LM` (26.5 MB, 256-dim) | Same size and CPU cost as base ResNet34 with Large-Margin fine-tuning and uniform pooling across utterance lengths (avoids `CAM++` `ceil_mode` boundary artifacts). | Requires a one-time ~28 MB upgrade download and 5-phrase re-enrollment; legacy `resnet34` profiles fail closed. |
+| `SileroVad` via existing `sherpa-onnx` + `AdaptiveEnergyVad` fallback | Eliminates typing/desk-bump triggers and soft-speech noise-floor poisoning with zero new packages in `requirements.txt`. | Falls back to heuristic energy detection if `silero_vad.onnx` is absent or fails to load. |
+| Unified `audio_prep.py` (boundary-only trim + 60–90 Hz HPF) | Eliminates train/serve skew and click artifacts caused by hard-spliced chunks and peak-ratio interior slicing (`_trim_silence_for_embed` removed). | Retains brief internal pauses inside the verification span (bounded by `max_buffer_s = 4.0`). |
+| 5-step bilingual enrollment (4 English + optional Arabic slot) | `best_score()` matches Arabic utterances directly against the optional 5th prototype (`0.42` consistency gate vs `0.55` for English) with zero English regression. | Adds ~10 s to initial enrollment compared to the previous 3-prompt flow. |
+| Role-safe `SpeakerLease` (`15.0 s`) + `NaN` fail-closed guards | Lets short backchannels (`< 0.85 s`) pass during active conversation while requiring identical `person_id`/`role`, no Face `STRANGER`, and `>= 0.05` multi-speaker margin. | Ambiguous overlapping voices revoke the lease immediately rather than keeping continuity. |
+| Default-deny `ToolAccessPolicy` enforced in Python | Guarantees `Guest` users cannot invoke memory, file, dev, or admin tools even if prompted around the LLM. | New tools default to blocked for guests until explicitly added to `GUEST_ALLOWED_TOOLS` or a per-guest preset. |
+
+### Biometric Thresholds and Sensitivity Presets
+
+Defined in [`core/security/sensitivity.py`](core/security/sensitivity.py) via `VoiceThresholdPolicy`:
+
+| Preset | Full Accept (`accept`) | Early Hard Reject (`hard_reject`) | Wake Clip (`wake`) | Lease Short (`< 0.85 s`) |
+|---|---:|---:|---:|---:|
+| `Standard` | `0.40` | `0.22` | `0.36` | `0.34` |
+| `Balanced` *(default)* | `0.46` | `0.26` | `0.42` | `0.39` |
+| `Strict` | `0.54` | `0.32` | `0.50` | `0.47` |
+
+### macOS Native Tools and Verified Messaging
+
+| Capability | Modules | Notes |
+|---|---|---|
+| Verified Messaging | [`core/messaging_mac.py`](core/messaging_mac.py), [`core/contacts.py`](core/contacts.py), [`actions/send_message.py`](actions/send_message.py) | iMessage/SMS, WhatsApp, and Telegram transports with Contacts.app lookup, E.164 normalization, alias resolution, and confirmation gate. |
+| Apple Workspace | [`plugins/apple_workspace.py`](plugins/apple_workspace.py) | Native Calendar, Notes, and Mail automation via JXA. |
+| Apple Shortcuts & Reminders | [`plugins/mac_shortcuts.py`](plugins/mac_shortcuts.py), [`actions/reminder.py`](actions/reminder.py) | `/usr/bin/shortcuts` bridge and Apple Reminders sync with `launchd` scheduling. |
+| Context, Files & Browser | [`plugins/context_assist.py`](plugins/context_assist.py), [`actions/file_controller.py`](actions/file_controller.py), [`core/openpages.py`](core/openpages.py) | Active selection/clipboard context, Spotlight search, Trash undo restore, and active browser URL via AppleScript. |
+| Windowing, Input & Security | [`actions/window_control.py`](actions/window_control.py), [`core/hotkey.py`](core/hotkey.py), [`core/oskey.py`](core/oskey.py), [`core/platform_support.py`](core/platform_support.py) | Multi-monitor AX window tiling, global Quartz Push-to-Talk polling, macOS Keychain master key for `secretstore`, and live Accessibility/Screen Recording probes. |
+| Voice Previews & UI Polish | [`core/voice_preview.py`](core/voice_preview.py), [`gui/cursor_glow.py`](gui/cursor_glow.py), [`gui/voice_lock_overlay.py`](gui/voice_lock_overlay.py), [`gui/people_overlay.py`](gui/people_overlay.py) | Cached async TTS voice previews in `CustomizeOverlay`, dynamic 5-step Voice Lock enrollment with upgrade banner, and PIN-gated People overlay. |
+
+### Reliability and Quality
+- **Graceful fallbacks:** `SileroVad` falls back to `AdaptiveEnergyVad` with a diagnostic log; legacy `wespeaker_en_voxceleb_resnet34` profiles fail closed and surface `UPGRADE & RE-ENROLL (~28 MB)` in **CONTROLS → VOICE LOCK**; `reset_gate(keep_lease=True)` fires only on the `not was_speaking` transition to avoid redundant queue churn during TTS playback.
+- **Deterministic containment:** `_pending_gap` overflow clears `_speech_span` to preserve contiguity; `SpeakerLease` rejects non-finite scores/timestamps and revokes on ambiguous multi-speaker margins across `_evaluate_verify`, `verify_clip`, and `verify_wake_clip`; borderline voice rejects use `lock_on_empty=False` (escalating to `lock_on_empty=True` only after 2 hard rejects within `20 s`).
+- **Automated tests:** `QT_QPA_PLATFORM=offscreen .venv/bin/python -m unittest discover -s tests` → **446 tests passing** (**269 tests** in `tests/security/`), covering DSP conditioning, VAD strategies, progressive `VoiceGate`, `SpeakerLease`, 5-step bilingual enrollment, `main.py` audio wiring, offscreen Qt overlays, and macOS native tool suites.
+
+### Security and Privacy
+- **Local-only biometrics:** Face and voice embeddings live in `config/security_profiles.json` (`0600` atomic write, git-ignored), separate from `config/api_keys.json`. Legacy `config/owner_face.json` and `config/owner_voice.json` migrate once automatically.
+- **Master secret protection:** On macOS, `core/oskey.py` stores the `secretstore` master key in the macOS Keychain.
+- **Opt-in diagnostics:** Structured per-verification telemetry (`dur_raw_s`, `dur_trim_s`, `speech_s`, `snr_db`, `score`, `second_best`, `thr`, `lease`, `vad`, `decision`) is disabled by default and toggled via `voice_lock_debug` in `memory/config_manager.py`. No raw audio clips are saved to disk.
+
+### Known Limitations and Roadmap
+- **Uncalibrated raw cosine thresholds:** Static per-preset thresholds are used without an imposter-cohort normalization step (AS-Norm), which can shift scores slightly across different microphones (e.g., MacBook mic vs. AirPods).
+- **No anti-spoofing liveness detection:** Biometric matching relies on multi-frame face matching and speaker embeddings, not audio/video replay-attack detection.
+- **In-app upgrade VAD reload:** After clicking `UPGRADE & RE-ENROLL (~28 MB)` on a legacy install, restart JARVIS once so `VoiceGate` switches its live VAD instance from `AdaptiveEnergyVad` to `SileroVad`.
+- **macOS TCC permissions:** Accessibility, Screen Recording, Contacts, and Automation permissions must be granted in System Settings for native window tiling, context capture, and Apple app automation.
+- **Roadmap:** Offline AS-Norm cohort calibration, guarded multi-prototype bank for cross-mic adaptation, and an offline FAR/FRR benchmark script under `tools/`.
+
+---
 
 ---
 
@@ -1160,6 +1265,9 @@ Everything stays on your machine. There is no MARK server, no telemetry and no a
 | Task reports | `reports/` | Plain Markdown. |
 | Your routines and quiet hours | `memory/routines.json` | Delete it and the built-in routines are recreated from your settings. |
 | Your unlock PIN | `config/api_keys.json` (`lock_pin`) | Only a salted PBKDF2 hash — the PIN itself is never written anywhere. |
+| Biometric face & voice profiles | `config/security_profiles.json` | Mode `0600` atomic write, git-ignored; holds embeddings only (never raw audio/images). |
+| `secretstore` master key (macOS) | macOS Keychain (`core/oskey.py`) | Stored outside the repo and outside `config/api_keys.json`. |
+| Voice Lock debug telemetry flag | `config/api_keys.json` (`voice_lock_debug`) | Opt-in boolean (default `false`); logs metrics to the activity log only. |
 | How the HUD looks | `config/api_keys.json` (`ui_look`) | Colour, centre, panels, motion — nothing personal. |
 
 All of them are listed in `.gitignore`, so a fork or a pull request cannot leak them by accident. **If you have already committed `config/api_keys.json` anywhere public, revoke that key** at [aistudio.google.com](https://aistudio.google.com/app/apikey) and generate a new one — removing the file in a later commit does not remove it from the history.
@@ -1175,12 +1283,26 @@ Your voice is streamed to Google's Gemini Live API while a session is open; that
 Personal and non-commercial use only.
 Licensed under **[Creative Commons BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/)**.
 
+- Original work: **Copyright (c) 2026 FatihMakes** ([FatihMakes/Mark-LVIII](https://github.com/FatihMakes/Mark-LVIII)).
+- Fork modifications & extensions: **Copyright (c) 2026 Mostafa Yaser (`@mostafammy`)** ([mostafammy/Mark-LVIII](https://github.com/mostafammy/Mark-LVIII)) — see [LICENSE](LICENSE) for the full attribution and modification notice under CC BY-NC 4.0 Section 3(a).
+
 ---
 
-## 👤 Connect with the Creator
+## 👤 Creators & Maintainers
 
-Engineered by a developer building a real-world JARVIS-style assistant.
-⭐ **Star the repository to support the journey to Mark 100.**
+### Fork Maintainer — Mostafa Yaser (`@mostafammy`)
+
+Extended with local biometric Face/Voice Lock (ResNet34-LM + Silero VAD + bilingual EN/AR enrollment), multi-person RBAC, macOS native tools, and verified messaging.
+
+| Platform | Link |
+| --- | --- |
+| GitHub | [@mostafammy](https://github.com/mostafammy) |
+| Fork Repository | [mostafammy/Mark-LVIII](https://github.com/mostafammy/Mark-LVIII) |
+
+### Original Creator — FatihMakes
+
+Engineered the upstream cross-platform Mark LVIII foundation.
+⭐ **Star the upstream repository to support the journey to Mark 100.**
 
 | Platform | Link |
 | --- | --- |
