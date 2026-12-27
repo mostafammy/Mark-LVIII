@@ -14,6 +14,7 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 
 from core import wake_word
+from core.security import speaker_engine
 from core.security.profile_store import ProfileStore
 from core.security.sensitivity import Sensitivity
 from memory import config_manager
@@ -29,6 +30,18 @@ ORTHO_2_VEC = np.array([0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float3
 ORTHO_3_VEC = np.array([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32)
 COS_050_VEC = np.array(
     [0.50, math.sqrt(1.0 - 0.50 * 0.50), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    dtype=np.float32,
+)
+COS_038_VEC = np.array(
+    [0.38, math.sqrt(1.0 - 0.38 * 0.38), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    dtype=np.float32,
+)
+COS_043_VEC = np.array(
+    [0.43, 0.0, 0.0, math.sqrt(1.0 - 0.43 * 0.43), 0.0, 0.0, 0.0, 0.0],
+    dtype=np.float32,
+)
+COS_040_GUEST_VEC = np.array(
+    [0.0, 0.40, math.sqrt(1.0 - 0.40 * 0.40), 0.0, 0.0, 0.0, 0.0, 0.0],
     dtype=np.float32,
 )
 
@@ -79,6 +92,12 @@ class FakeEmbedder:
             return ORTHO_3_VEC.copy()
         if abs(peak - 1900.0) < 80.0:
             return COS_050_VEC.copy()
+        if abs(peak - 2300.0) < 80.0:
+            return COS_038_VEC.copy()
+        if abs(peak - 2700.0) < 80.0:
+            return COS_043_VEC.copy()
+        if abs(peak - 3100.0) < 80.0:
+            return COS_040_GUEST_VEC.copy()
         return OWNER_VEC.copy()
 
 
@@ -127,14 +146,14 @@ class VoiceLockServiceTests(unittest.TestCase):
         self.cfg_state["voice_lock_enabled"] = enabled
         self.cfg_state["voice_lock_sensitivity"] = sensitivity
         if enrolled:
-            store = ProfileStore(self.profile_path, "voice", "wespeaker_en_voxceleb_resnet34", EMBED_DIM)
+            store = ProfileStore(self.profile_path, "voice", speaker_engine.MODEL_ID, EMBED_DIM)
             store.save([OWNER_VEC, OWNER_VEC, OWNER_VEC])
 
         self.embedder = FakeEmbedder(ready=ready)
         svc = VoiceLockService(
             embedder_factory=lambda: self.embedder,
             store_factory=lambda dim: ProfileStore(
-                self.profile_path, "voice", "wespeaker_en_voxceleb_resnet34", dim
+                self.profile_path, "voice", speaker_engine.MODEL_ID, dim
             ),
             log=self.logs.append,
             clock=self.clock,
@@ -191,17 +210,13 @@ class VoiceLockServiceTests(unittest.TestCase):
         svc.stop()
 
     def test_enrollment_session_suppresses_emit(self) -> None:
+        from core.security.voice_lock_service import ENROLL_PROMPTS
+
         svc = self._make_service(enrolled=False, ready=True, enabled=False)
         session = svc.begin_enrollment()
         self.assertTrue(svc.enrolling)
-        self.assertEqual(
-            session.prompts,
-            (
-                "Jarvis, check my schedule and open my workspace.",
-                "Jarvis, what is the weather like this afternoon?",
-                "Jarvis, remind me to call home at seven tonight.",
-            ),
-        )
+        self.assertEqual(len(session.prompts), 5)
+        self.assertEqual(session.prompts, ENROLL_PROMPTS)
         emitted: list[bytes] = []
         for b in tone_blocks(3.0, 300.0):
             svc.feed(b, emitted.append)
@@ -214,14 +229,19 @@ class VoiceLockServiceTests(unittest.TestCase):
     def test_enrollment_consistency_check(self) -> None:
         svc = self._make_service(enrolled=False, ready=True, enabled=False)
         session = svc.begin_enrollment()
-        for freq in (300.0, 700.0, 1100.0):
-            for b in tone_blocks(3.6, freq):
-                svc.feed(b, lambda _bytes: None)
-            ok, _msg = session.capture_step(timeout_s=1.0)
-            self.assertTrue(ok)
-        ok, msg = session.finish()
+        for b in silence_blocks(0.5) + tone_blocks(2.2, 300.0):
+            svc.feed(b, lambda _bytes: None)
+        ok, msg = session.capture_step(timeout_s=1.0)
+        self.assertTrue(ok, msg)
+        self.assertEqual(session.step, 1)
+
+        # Outlier on step 2 is rejected immediately without wiping step 1.
+        for b in silence_blocks(0.5) + tone_blocks(2.2, 700.0):
+            svc.feed(b, lambda _bytes: None)
+        ok, msg = session.capture_step(timeout_s=1.0)
         self.assertFalse(ok)
-        self.assertIn("Samples were too different", msg)
+        self.assertIn("match", msg.lower())
+        self.assertEqual(session.step, 1)
         self.assertFalse(self.profile_path.exists())
         session.cancel()
         svc.stop()
@@ -229,21 +249,22 @@ class VoiceLockServiceTests(unittest.TestCase):
     def test_enrollment_success_saves_profile(self) -> None:
         svc = self._make_service(enrolled=False, ready=True, enabled=False)
         session = svc.begin_enrollment()
-        for step_idx in range(3):
+        for step_idx in range(5):
             self.assertEqual(session.step, step_idx)
-            for b in tone_blocks(3.6, 300.0):
+            speech_s = 1.7 if step_idx == 3 else 2.2
+            for b in silence_blocks(0.5) + tone_blocks(speech_s, 300.0):
                 svc.feed(b, lambda _bytes: None)
-            ok, _msg = session.capture_step(timeout_s=1.0)
-            self.assertTrue(ok)
-        ok, _msg = session.finish()
-        self.assertTrue(ok)
+            ok, msg = session.capture_step(timeout_s=1.0)
+            self.assertTrue(ok, msg)
+        ok, msg = session.finish()
+        self.assertTrue(ok, msg)
         self.assertFalse(svc.enrolling)
         self.assertTrue(svc.active)
         self.assertTrue(svc.enabled)
-        store = ProfileStore(self.profile_path, "voice", "wespeaker_en_voxceleb_resnet34", EMBED_DIM)
+        store = ProfileStore(self.profile_path, "voice", speaker_engine.MODEL_ID, EMBED_DIM)
         loaded = store.load()
         self.assertIsNotNone(loaded)
-        self.assertEqual(len(loaded.samples), 3)
+        self.assertEqual(len(loaded.samples), 5)
         svc.stop()
 
     def test_verify_clip_threshold_by_sensitivity(self) -> None:
@@ -286,13 +307,24 @@ class VoiceLockServiceTests(unittest.TestCase):
         st = svc.status()
         self.assertEqual(
             set(st.keys()),
-            {"installed", "ready", "enrolled", "enabled", "active", "sensitivity"},
+            {
+                "installed",
+                "ready",
+                "enrolled",
+                "enabled",
+                "active",
+                "sensitivity",
+                "vad_ready",
+                "vad_kind",
+                "needs_model_upgrade",
+            },
         )
         self.assertTrue(st["ready"])
         self.assertTrue(st["enrolled"])
         self.assertTrue(st["enabled"])
         self.assertTrue(st["active"])
         self.assertEqual(st["sensitivity"], "balanced")
+        self.assertIn(st["vad_kind"], ("silero", "energy"))
         svc.stop()
 
     def test_stranger_log_throttled_at_5s(self) -> None:
@@ -490,7 +522,7 @@ class VoiceLockServiceTests(unittest.TestCase):
         session.flush_input()
         ok, _msg = session.capture_step(timeout_s=0.05)
         self.assertFalse(ok)
-        for b in tone_blocks(3.6, 300.0):
+        for b in silence_blocks(0.5) + tone_blocks(2.2, 300.0):
             svc.feed(b, lambda _bytes: None)
         ok, _msg = session.capture_step(timeout_s=1.0)
         self.assertTrue(ok)
@@ -513,7 +545,7 @@ class VoiceLockServiceTests(unittest.TestCase):
                 self._thread.start()
 
             def _run(self, on_block) -> None:
-                for b in tone_blocks(2.2, 300.0):
+                for b in silence_blocks(0.5) + tone_blocks(2.2, 300.0):
                     if self._stop:
                         break
                     on_block(b.reshape(-1, 1))
@@ -534,7 +566,7 @@ class VoiceLockServiceTests(unittest.TestCase):
         svc = VoiceLockService(
             embedder_factory=lambda: embedder,
             store_factory=lambda dim: ProfileStore(
-                self.profile_path, "voice", "wespeaker_en_voxceleb_resnet34", dim
+                self.profile_path, "voice", speaker_engine.MODEL_ID, dim
             ),
             log=self.logs.append,
             clock=self.clock,
@@ -563,7 +595,7 @@ class VoiceLockServiceTests(unittest.TestCase):
         svc = VoiceLockService(
             embedder_factory=lambda: embedder,
             store_factory=lambda dim: ProfileStore(
-                self.profile_path, "voice", "wespeaker_en_voxceleb_resnet34", dim
+                self.profile_path, "voice", speaker_engine.MODEL_ID, dim
             ),
             log=self.logs.append,
             clock=self.clock,
@@ -571,7 +603,7 @@ class VoiceLockServiceTests(unittest.TestCase):
             mic_stream_factory=mic_factory,
         )
         session = svc.begin_enrollment()
-        for b in tone_blocks(2.2, 300.0):
+        for b in silence_blocks(0.5) + tone_blocks(2.2, 300.0):
             svc.feed(b, lambda _bytes: None)
         ok, msg = session.capture_step(timeout_s=1.0)
         self.assertTrue(ok, msg)
@@ -612,7 +644,7 @@ class VoiceLockServiceTests(unittest.TestCase):
         svc = VoiceLockService(
             embedder_factory=lambda: embedder,
             store_factory=lambda dim: ProfileStore(
-                self.profile_path, "voice", "wespeaker_en_voxceleb_resnet34", dim
+                self.profile_path, "voice", speaker_engine.MODEL_ID, dim
             ),
             log=self.logs.append,
             clock=self.clock,
@@ -631,13 +663,13 @@ class VoiceLockServiceTests(unittest.TestCase):
         svc = self._make_service(enrolled=False, ready=True, enabled=False)
         session = svc.begin_enrollment()
         rng = np.random.default_rng(42)
-        # 1.5s ambient room noise (~500 RMS) followed by 2.0s of moderate speech
+        # 1.5s ambient room noise (~500 RMS) followed by 2.1s of moderate speech
         # (~1500 RMS) with 150ms inter-word pauses.
         for _ in range(int(1.5 * SAMPLE_RATE / BLOCK_SIZE)):
             noise = rng.normal(0.0, 500.0, size=BLOCK_SIZE).astype(np.int16)
             svc.feed(noise, lambda _bytes: None)
         for _ in range(3):
-            for b in tone_blocks(0.6, 300.0, amplitude=2100):
+            for b in tone_blocks(0.7, 300.0, amplitude=2100):
                 svc.feed(b, lambda _bytes: None)
             for _ in range(int(0.15 * SAMPLE_RATE / BLOCK_SIZE)):
                 pause = rng.normal(0.0, 450.0, size=BLOCK_SIZE).astype(np.int16)
@@ -656,27 +688,15 @@ class VoiceLockServiceTests(unittest.TestCase):
         self.assertTrue(svc._queue.empty())
         self.assertEqual(emitted, [])
 
-    def test_trim_silence_for_embed_strips_leading_and_trailing_noise(self) -> None:
-        from core.security.voice_lock_service import _trim_silence_for_embed
-
-        lead = np.zeros(int(0.4 * SAMPLE_RATE), dtype=np.int16)
-        mid = np.concatenate(tone_blocks(0.6, 300.0, amplitude=4000))
-        tail = np.zeros(int(0.4 * SAMPLE_RATE), dtype=np.int16)
-        combined = np.concatenate([lead, mid, tail])
-        trimmed = _trim_silence_for_embed(combined, SAMPLE_RATE)
-        self.assertLess(trimmed.size, combined.size)
-        self.assertGreaterEqual(trimmed.size, mid.size)
-
     def test_forward_coalesces_buffered_blocks(self) -> None:
         svc = self._make_service()
         emitted: list[bytes] = []
-        # 0.7s triggers verification at 0.65s (21 blocks -> coalesced into 2 chunks: 16384 + remainder)
-        # followed by only 2 live blocks while OPEN.
-        for b in tone_blocks(0.7, 300.0):
+        # 0.85s triggers verification at 0.75s (24+ blocks -> coalesced into 16384-byte chunks).
+        for b in tone_blocks(0.85, 300.0):
             svc.feed(b, emitted.append)
         svc._drain()
         total_bytes = sum(len(c) for c in emitted)
-        self.assertGreaterEqual(total_bytes, int(0.65 * SAMPLE_RATE) * 2)
+        self.assertGreaterEqual(total_bytes, int(0.75 * SAMPLE_RATE) * 2)
         self.assertEqual(len(emitted[0]), 16384)
         self.assertLessEqual(len(emitted), 5)
         svc.stop()
@@ -719,6 +739,123 @@ class VoiceLockServiceTests(unittest.TestCase):
         self.assertEqual(loaded_on, [True])
         svc_on.stop()
 
+    def test_progressive_defer_then_accept_forwards_full_utterance(self) -> None:
+        from core.security.voice_gate import Verify, VerifyOutcome
+
+        svc = self._make_service(sensitivity="balanced")
+        # Return borderline score (0.38, between hard_reject=0.26 and accept=0.46) at
+        # checkpoint 0, then owner score (1.0) at checkpoint 1.
+        scores = [COS_038_VEC, OWNER_VEC]
+        svc._get_embedder().embed = lambda _pcm, _sr: scores.pop(0)  # type: ignore[attr-defined]
+
+        emitted: list[bytes] = []
+        for b in tone_blocks(1.45, 300.0):
+            svc.feed(b, emitted.append)
+        svc._drain()
+        total_bytes = sum(len(c) for c in emitted)
+        self.assertGreaterEqual(total_bytes, int(1.35 * SAMPLE_RATE) * 2)
+        self.assertEqual(scores, [])
+
+        # Confirm direct _evaluate_verify returns DEFER on non-final borderline clip.
+        ev = Verify(
+            pcm=np.concatenate(tone_blocks(0.75, 300.0)),
+            speech_s=0.75,
+            checkpoint_idx=0,
+            final=False,
+        )
+        svc._get_embedder().embed = lambda _pcm, _sr: COS_038_VEC  # type: ignore[attr-defined]
+        outcome, match, score, _thr, _second, _idx = svc._evaluate_verify(ev)
+        self.assertEqual(outcome, VerifyOutcome.DEFER)
+        self.assertIsNone(match)
+        self.assertAlmostEqual(score, 0.38, places=4)
+        svc.stop()
+
+    def test_reset_gate_keep_lease_preserves_short_backchannel_but_sleep_revokes(self) -> None:
+        svc = self._make_service(sensitivity="balanced")
+        emitted: list[bytes] = []
+
+        # Full owner utterance grants conversational lease.
+        for b in tone_blocks(0.9, 300.0):
+            svc.feed(b, emitted.append)
+        svc._drain()
+        self.assertGreater(len(emitted), 0)
+
+        # reset_gate(keep_lease=True) (e.g. JARVIS starts speaking) keeps lease active.
+        svc.reset_gate(keep_lease=True)
+        svc._drain()
+        emitted.clear()
+
+        # Short owner backchannel (0.6 s < 0.85 s, cosine 0.43 >= lease_short 0.39) passes.
+        for b in tone_blocks(0.6, 2700.0) + silence_blocks(0.45):
+            svc.feed(b, emitted.append)
+        svc._drain()
+        self.assertGreater(len(emitted), 0)
+
+        # Default reset_gate() (sleep/lock) revokes the lease.
+        svc.reset_gate()
+        svc._drain()
+        emitted.clear()
+
+        # Same short backchannel (cosine 0.43 < accept 0.46) is now rejected.
+        for b in tone_blocks(0.6, 2700.0) + silence_blocks(0.45):
+            svc.feed(b, emitted.append)
+        svc._drain()
+        self.assertEqual(emitted, [])
+        svc.stop()
+
+    def test_verify_wake_clip_uses_wake_threshold(self) -> None:
+        svc = self._make_service(sensitivity="balanced")
+        # BALANCED: wake=0.42, accept=0.46.
+        clip_043 = np.concatenate(tone_blocks(0.8, 2700.0))
+        clip_038 = np.concatenate(tone_blocks(0.8, 2300.0))
+
+        self.assertTrue(svc.verify_wake_clip(clip_043))
+        # Wake pass below accept threshold does not grant a full lease.
+        self.assertIsNone(svc._lease.active_speaker(self.clock.now()))
+        self.assertFalse(svc.verify_wake_clip(clip_038))
+        # Full accept score grants lease.
+        self.assertTrue(svc.verify_wake_clip(np.concatenate(tone_blocks(0.8, 300.0))))
+        self.assertIsNotNone(svc._lease.active_speaker(self.clock.now()))
+        svc.stop()
+
+    def test_legacy_model_upgrade_status_and_debug_telemetry(self) -> None:
+        svc = self._make_service(enrolled=True, ready=True, enabled=True)
+        with (
+            patch.object(speaker_engine, "has_legacy_model", return_value=True),
+            patch.object(speaker_engine, "is_vad_ready", return_value=False),
+        ):
+            st = svc.status()
+            self.assertTrue(st["needs_model_upgrade"])
+            self.assertFalse(st["vad_ready"])
+            self.assertEqual(st["vad_kind"], "energy")
+
+        self.cfg_state["voice_lock_debug"] = True
+        with patch.object(config_manager, "get_voice_lock_debug", return_value=True):
+            emitted: list[bytes] = []
+            for b in silence_blocks(0.35) + tone_blocks(0.9, 300.0):
+                svc.feed(b, emitted.append)
+            svc._drain()
+        telemetry_logs = [m for m in self.logs if "telemetry" in m.lower()]
+        self.assertEqual(len(telemetry_logs), 1)
+        line = telemetry_logs[0]
+        for token in (
+            "dur_raw=",
+            "dur_trim=",
+            "speech=",
+            "ckpt=",
+            "final=",
+            "snr=",
+            "score=",
+            "second=",
+            "sample=",
+            "thr=",
+            "lease=",
+            "vad=",
+            "decision=",
+        ):
+            self.assertIn(token, line)
+        svc.stop()
+
 
 class MultiPersonVoiceLockTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -731,7 +868,7 @@ class MultiPersonVoiceLockTests(unittest.TestCase):
             self.root / "security_profiles.json",
             face_model_id="sface_test",
             face_dim=4,
-            voice_model_id="wespeaker_en_voxceleb_resnet34",
+            voice_model_id=speaker_engine.MODEL_ID,
             voice_dim=EMBED_DIM,
             clock=self.clock,
         )
@@ -758,7 +895,7 @@ class MultiPersonVoiceLockTests(unittest.TestCase):
         return VoiceLockService(
             embedder_factory=lambda: FakeEmbedder(ready=True),
             store_factory=lambda dim: ProfileStore(
-                self.root / "owner_voice.json", "voice", "wespeaker_en_voxceleb_resnet34", dim
+                self.root / "owner_voice.json", "voice", speaker_engine.MODEL_ID, dim
             ),
             log=lambda _m: None,
             clock=self.clock,
@@ -804,8 +941,9 @@ class MultiPersonVoiceLockTests(unittest.TestCase):
         self.person_store.set_voice("owner", [OWNER_VEC])
         svc = self._make(enabled=False)
         session = svc.begin_enrollment(person_id="alex", name="Alex", role=Role.GUEST, notes="Coworker")
-        for _ in range(3):
-            for b in tone_blocks(2.2, 700.0):
+        for step_idx in range(5):
+            speech_s = 1.7 if step_idx == 3 else 2.2
+            for b in silence_blocks(0.5) + tone_blocks(speech_s, 700.0):
                 svc.feed(b, lambda _b: None)
             ok, msg = session.capture_step(timeout_s=1.0)
             self.assertTrue(ok, msg)
@@ -815,7 +953,50 @@ class MultiPersonVoiceLockTests(unittest.TestCase):
         self.assertFalse(self.cfg_state["voice_lock_enabled"])
         rec = self.person_store.get("alex")
         self.assertIsNotNone(rec.voice)
+        self.assertEqual(len(rec.voice.samples), 5)
         self.assertEqual(rec.notes, "Coworker")
+        svc.stop()
+
+    def test_lease_rejects_different_speaker_and_revokes_on_stranger_face(self) -> None:
+        from core.security.identity import ANONYMOUS_GUEST
+        from core.security.person_store import Role
+
+        self.person_store.set_voice("owner", [OWNER_VEC])
+        alex = self.person_store.upsert_person("Alex", Role.GUEST)
+        self.person_store.set_voice(alex.person_id, [STRANGER_VEC], name="Alex", role=Role.GUEST)
+        svc = self._make(enabled=True)
+
+        # 1. Owner grants lease via full utterance.
+        emitted: list[bytes] = []
+        for b in tone_blocks(0.9, 300.0):
+            svc.feed(b, emitted.append)
+        svc._drain()
+        self.assertGreater(len(emitted), 0)
+
+        # 2. Guest short utterance with score 0.40 (>= lease_short 0.39, < accept 0.46) is rejected.
+        svc.reset_gate(keep_lease=True)
+        svc._drain()
+        emitted.clear()
+        for b in tone_blocks(0.6, 3100.0) + silence_blocks(0.45):
+            svc.feed(b, emitted.append)
+        svc._drain()
+        self.assertEqual(emitted, [])
+
+        # 3. Re-grant owner lease, then Face Lock reports ANONYMOUS_GUEST.
+        for b in tone_blocks(0.9, 300.0):
+            svc.feed(b, emitted.append)
+        svc._drain()
+        svc.reset_gate(keep_lease=True)
+        svc._drain()
+        self.identity_ctx.set_viewer(ANONYMOUS_GUEST)
+        emitted.clear()
+
+        # Owner short utterance (score 0.43 >= lease_short 0.39) is rejected and revokes lease.
+        for b in tone_blocks(0.6, 2700.0) + silence_blocks(0.45):
+            svc.feed(b, emitted.append)
+        svc._drain()
+        self.assertEqual(emitted, [])
+        self.assertIsNone(svc._lease.active_speaker(self.clock.now()))
         svc.stop()
 
     def test_expired_guest_voice_is_rejected(self) -> None:

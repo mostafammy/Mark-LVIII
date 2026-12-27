@@ -1,53 +1,49 @@
-"""Speaker verification worker service and enrollment session for Voice Lock."""
+"""Speaker verification worker service for Voice Lock."""
 
 from __future__ import annotations
 
-from collections import deque
-from pathlib import Path
+from dataclasses import dataclass
 import queue
 import threading
-import time
 from typing import Any, Callable
 
 import numpy as np
 
 from core.security import speaker_engine
+from core.security.audio_prep import measure_clip_quality, preprocess_pcm, trim_boundaries
 from core.security.identity import IdentityContext, IdentityMatch
 from core.security.person_store import OWNER_ID, OWNER_NAME, PersonStore, Role
 from core.security.ports import Clock, MonotonicClock, SpeakerEmbedder
 from core.security.profile_store import BiometricProfile, ProfileStore
-from core.security.sensitivity import Sensitivity, VOICE_THRESHOLDS
-from core.security.vectors import best_score, cosine, l2_normalize
-from core.security.voice_gate import EnergyVad, Forward, GateState, Rejected, Verify, VoiceGate
+from core.security.sensitivity import Sensitivity, VOICE_POLICIES
+from core.security.speaker_lease import SpeakerLease
+from core.security.vad import SileroVad, create_vad
+from core.security.vectors import cosine
+from core.security.voice_enrollment import ENROLL_PROMPTS, EnrollmentSession
+from core.security.voice_gate import (
+    Forward,
+    GateConfig,
+    GateState,
+    Rejected,
+    Verify,
+    VerifyOutcome,
+    VoiceGate,
+)
 from memory import config_manager
 
-ENROLL_PROMPTS: tuple[str, str, str] = (
-    "Jarvis, check my schedule and open my workspace.",
-    "Jarvis, what is the weather like this afternoon?",
-    "Jarvis, remind me to call home at seven tonight.",
-)
+__all__ = [
+    "ENROLL_PROMPTS",
+    "EnrollmentSession",
+    "VerificationTelemetry",
+    "VoiceLockService",
+]
 
-_ENROLL_SPEECH_S = 2.0
-_ENROLL_HANGOVER_S = 0.25
-_ENROLL_FALLBACK_WAIT_S = 0.35
-_ENROLL_FEED_STALE_S = 0.5
-_ENROLL_SILENT_PEAK = 10
-_ENROLL_VAD_FLOOR = 400.0
-_ENROLL_VAD_RATIO = 2.2
-_ENROLL_VAD_MIN_RMS = 200.0
-_ENROLL_MIN_COSINE = 0.35
-_ENROLL_QUEUE_MAX_BLOCKS = 300
 _AUDIO_QUEUE_MAX = 200
 _REJECT_LOG_INTERVAL_S = 5.0
 _REJECT_VERIFY_COOLDOWN_S = 8.0
 _MISSING_LOG_INTERVAL_S = 60.0
 _AUDIO_GAP_RESET_S = 1.2
 _MAX_EMIT_BYTES = 16384
-_RMS_METER_SCALE = 8000.0
-_TRIM_FRAME_S = 0.032
-_TRIM_MIN_RMS = 150.0
-_TRIM_PEAK_RATIO = 0.25
-_TRIM_MIN_KEEP_S = 0.35
 
 _ITEM_AUDIO = "audio"
 _ITEM_WAKE = "wake"
@@ -55,363 +51,38 @@ _ITEM_PTT_RELEASE = "ptt_release"
 _ITEM_RESET = "reset"
 
 
-def _trim_silence_for_embed(arr: np.ndarray, sample_rate: int) -> np.ndarray:
-    """Trim leading, trailing, and long quiet gaps so embeddings focus on speech."""
-    if arr.size == 0 or sample_rate <= 0:
-        return arr
-    frame_len = max(1, round(_TRIM_FRAME_S * sample_rate))
-    n_frames = arr.size // frame_len
-    if n_frames < 4:
-        return arr
-    trimmed = arr[: n_frames * frame_len].reshape(n_frames, frame_len).astype(np.float64, copy=False)
-    rms = np.sqrt(np.mean(trimmed * trimmed, axis=1))
-    peak_rms = float(np.max(rms))
-    if peak_rms <= 0.0:
-        return arr
-    thr = max(_TRIM_MIN_RMS, _TRIM_PEAK_RATIO * peak_rms)
-    active = rms >= thr
-    if not np.any(active):
-        return arr
-    # Dilate by 1 frame on each side to preserve consonant onsets and tails.
-    dilated = active.copy()
-    dilated[1:] |= active[:-1]
-    dilated[:-1] |= active[1:]
-    chunks = [
-        arr[idx * frame_len : (idx + 1) * frame_len]
-        for idx, keep in enumerate(dilated)
-        if keep
-    ]
-    if not chunks:
-        return arr
-    kept = np.concatenate(chunks)
-    if kept.size < round(_TRIM_MIN_KEEP_S * sample_rate):
-        return arr
-    return kept
+@dataclass(frozen=True)
+class VerificationTelemetry:
+    """Structured diagnostic snapshot emitted when voice_lock_debug is enabled."""
+
+    dur_raw_s: float
+    dur_trim_s: float
+    speech_s: float
+    ckpt: int
+    final: bool
+    snr_db: float
+    score: float
+    second_best: float | None
+    best_sample: int
+    thr: float
+    lease: bool
+    vad: str
+    decision: str
 
 
-def _close_stream(stream: Any) -> None:
-    """Stop and close an optional microphone stream without raising."""
-    if stream is None:
-        return
-    try:
-        stop = getattr(stream, "stop", None)
-        if callable(stop):
-            stop()
-    except Exception:
-        pass
-    try:
-        close = getattr(stream, "close", None)
-        if callable(close):
-            close()
-    except Exception:
-        pass
-
-
-class EnrollmentSession:
-    """Three-phrase voice enrollment flow driven by UI actions and mic blocks."""
-
-    prompts: tuple[str, str, str] = ENROLL_PROMPTS
-
-    def __init__(
-        self,
-        service: VoiceLockService,
-        sample_rate: int,
-        *,
-        person_id: str = OWNER_ID,
-        name: str = OWNER_NAME,
-        role: Role = Role.OWNER,
-        expires_at: float | None = None,
-        session_only: bool = False,
-        notes: str | None = None,
-    ) -> None:
-        self._service = service
-        self._sample_rate = int(sample_rate)
-        self.person_id = str(person_id or OWNER_ID).strip() or OWNER_ID
-        self.name = str(name or OWNER_NAME).strip() or OWNER_NAME
-        self.role = Role.OWNER if self.person_id == OWNER_ID else Role.parse(role)
-        self.expires_at = expires_at
-        self.session_only = bool(session_only)
-        self.notes = notes
-        self._vad = EnergyVad(
-            sample_rate=self._sample_rate,
-            floor_init=_ENROLL_VAD_FLOOR,
-            ratio=_ENROLL_VAD_RATIO,
-            min_rms=_ENROLL_VAD_MIN_RMS,
-        )
-        self._cond = threading.Condition()
-        self._blocks: deque[np.ndarray] = deque(maxlen=_ENROLL_QUEUE_MAX_BLOCKS)
-        self._latest_block: np.ndarray | None = None
-        self._samples: list[np.ndarray] = []
-        self._last_capture_ok = False
-        self._last_feed_at: float | None = None
-        self._fallback_stream: Any = None
-        self._cancelled = False
-        self._finished = False
-
-    @property
-    def step(self) -> int:
-        """Number of voice samples captured so far (0..3)."""
-        with self._cond:
-            return len(self._samples)
-
-    def _close_fallback_stream(self) -> None:
-        with self._cond:
-            stream = self._fallback_stream
-            self._fallback_stream = None
-        _close_stream(stream)
-
-    def _push_block(self, block: np.ndarray, *, from_feed: bool = True) -> None:
-        """Accept a copied int16 PCM block without blocking."""
-        stream_to_close = None
-        with self._cond:
-            if self._cancelled or self._finished:
-                return
-            if from_feed:
-                self._last_feed_at = time.monotonic()
-                if self._fallback_stream is not None:
-                    stream_to_close = self._fallback_stream
-                    self._fallback_stream = None
-            self._latest_block = block
-            self._blocks.append(block)
-            self._cond.notify_all()
-        if stream_to_close is not None:
-            _close_stream(stream_to_close)
-
-    def _push_fallback_block(self, block: Any) -> None:
-        """Accept a PCM block from the fallback microphone stream."""
-        arr = np.asarray(block, dtype=np.int16)
-        if arr.ndim > 1:
-            arr = arr[:, 0]
-        copied = arr.copy()
-        if copied.size == 0:
-            return
-        with self._cond:
-            if (
-                self._last_feed_at is not None
-                and (time.monotonic() - self._last_feed_at) < _ENROLL_FEED_STALE_S
-            ):
-                return
-        self._push_block(copied, from_feed=False)
-
-    def _ensure_fallback_stream(self, deadline: float) -> tuple[bool, str]:
-        """Open a direct mic stream only when live feed() blocks are absent."""
-        factory = self._service._mic_stream_factory
-        if factory is None:
-            return True, ""
-
-        with self._cond:
-            if self._cancelled:
-                return False, "Enrollment cancelled."
-            if self._fallback_stream is not None:
-                return True, ""
-            feed_fresh = (
-                self._last_feed_at is not None
-                and (time.monotonic() - self._last_feed_at) <= _ENROLL_FEED_STALE_S
-            )
-            if self._blocks or feed_fresh:
-                return True, ""
-
-            wait_until = min(deadline, time.monotonic() + _ENROLL_FALLBACK_WAIT_S)
-            while not self._blocks and not self._cancelled:
-                rem = wait_until - time.monotonic()
-                if rem <= 0:
-                    break
-                self._cond.wait(timeout=min(rem, 0.05))
-                if self._last_feed_at is not None and (
-                    time.monotonic() - self._last_feed_at
-                ) <= _ENROLL_FEED_STALE_S:
-                    return True, ""
-            if self._cancelled:
-                return False, "Enrollment cancelled."
-            if self._blocks:
-                return True, ""
-
-        try:
-            stream = factory(self._sample_rate, self._push_fallback_block)
-        except Exception as exc:
-            return (
-                False,
-                f"Microphone unavailable: {exc} — check microphone access and device settings.",
-            )
-
-        with self._cond:
-            feed_fresh = (
-                self._last_feed_at is not None
-                and (time.monotonic() - self._last_feed_at) <= _ENROLL_FEED_STALE_S
-            )
-            if self._cancelled or self._finished or feed_fresh or self._fallback_stream is not None:
-                discard = stream
-            else:
-                self._fallback_stream = stream
-                discard = None
-        if discard is not None:
-            _close_stream(discard)
-        return True, ""
-
-    def level(self) -> float:
-        """Current microphone input level normalized to [0.0, 1.0]."""
-        with self._cond:
-            block = self._latest_block
-            if self._cancelled or self._finished or block is None or block.size == 0:
-                return 0.0
-        arr = block.astype(np.float64, copy=False)
-        rms = float(np.sqrt(np.mean(arr * arr)))
-        return float(min(1.0, max(0.0, rms / _RMS_METER_SCALE)))
-
-    def capture_step(self, timeout_s: float = 10.0) -> tuple[bool, str]:
-        """Block until 2.0 s of VAD speech is captured and embedded, or timeout."""
-        with self._cond:
-            if self._cancelled:
-                return False, "Enrollment cancelled."
-            if self._finished:
-                return False, "Enrollment already finished."
-            if len(self._samples) >= 3:
-                return True, "All 3 samples already captured."
-
-        embedder = self._service._get_embedder()
-        if not embedder.ready():
-            return False, "Voice Lock model is not ready."
-
-        self._vad = EnergyVad(
-            sample_rate=self._sample_rate,
-            floor_init=_ENROLL_VAD_FLOOR,
-            ratio=_ENROLL_VAD_RATIO,
-            min_rms=_ENROLL_VAD_MIN_RMS,
-        )
-        target_samples = round(_ENROLL_SPEECH_S * self._sample_rate)
-        hangover_samples = round(_ENROLL_HANGOVER_S * self._sample_rate)
-        deadline = time.monotonic() + max(0.01, float(timeout_s))
-
-        ok_mic, mic_err = self._ensure_fallback_stream(deadline)
-        if not ok_mic:
-            with self._cond:
-                self._last_capture_ok = False
-            return False, mic_err
-
-        speech_blocks: list[np.ndarray] = []
-        speech_samples = 0
-        hangover_remaining = 0
-        blocks_seen = 0
-        max_abs = 0
-
-        while speech_samples < target_samples:
-            with self._cond:
-                if self._cancelled:
-                    return False, "Enrollment cancelled."
-                while not self._blocks:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        break
-                    self._cond.wait(timeout=min(remaining, 0.1))
-                    if self._cancelled:
-                        return False, "Enrollment cancelled."
-                if not self._blocks:
-                    break
-                batch = list(self._blocks)
-                self._blocks.clear()
-
-            for block in batch:
-                blocks_seen += 1
-                if block.size > 0:
-                    peak = int(np.abs(block).max())
-                    if peak > max_abs:
-                        max_abs = peak
-                if self._vad.is_speech(block):
-                    speech_blocks.append(block)
-                    speech_samples += int(block.shape[0])
-                    hangover_remaining = hangover_samples
-                    if speech_samples >= target_samples:
-                        break
-                elif speech_blocks and hangover_remaining > 0:
-                    speech_blocks.append(block)
-                    n_blk = int(block.shape[0])
-                    speech_samples += n_blk
-                    hangover_remaining = max(0, hangover_remaining - n_blk)
-                    if speech_samples >= target_samples:
-                        break
-
-        if speech_samples < target_samples:
-            with self._cond:
-                self._last_capture_ok = False
-            if blocks_seen == 0:
-                return (
-                    False,
-                    "No microphone audio received — check microphone access and device settings.",
-                )
-            if max_abs <= _ENROLL_SILENT_PEAK:
-                return (
-                    False,
-                    "Microphone is delivering silence — check OS microphone permission and mute settings.",
-                )
-            return False, "Timed out waiting for speech — please speak clearly and closer to the mic."
-
-        pcm = np.concatenate(speech_blocks)
-        emb = embedder.embed(pcm, self._sample_rate)
-        if emb is None:
-            with self._cond:
-                self._last_capture_ok = False
-            return False, "Could not extract voiceprint — please speak clearly and try again."
-
-        norm_emb = l2_normalize(emb)
-        with self._cond:
-            self._blocks.clear()
-            self._samples.append(norm_emb)
-            self._last_capture_ok = True
-            count = len(self._samples)
-        return True, f"Sample {count}/3 captured."
-
-    def flush_input(self) -> None:
-        """Discard buffered pre-record audio blocks before starting a capture step."""
-        with self._cond:
-            self._blocks.clear()
-
-    def retry_step(self) -> None:
-        """Clear buffered audio and undo the most recently captured step if any."""
-        with self._cond:
-            self._blocks.clear()
-            if self._last_capture_ok and self._samples:
-                self._samples.pop()
-                self._last_capture_ok = False
-
-    def finish(self) -> tuple[bool, str]:
-        """Validate 3-sample consistency, save the profile, and enable Voice Lock."""
-        with self._cond:
-            if self._cancelled:
-                return False, "Enrollment cancelled."
-            if len(self._samples) < 3:
-                return False, "Please record all 3 voice samples first."
-            samples = list(self._samples)
-
-        for i in range(len(samples)):
-            for j in range(i + 1, len(samples)):
-                if cosine(samples[i], samples[j]) < _ENROLL_MIN_COSINE:
-                    with self._cond:
-                        self._samples.clear()
-                        self._blocks.clear()
-                        self._last_capture_ok = False
-                    return (
-                        False,
-                        "Samples were too different — please re-record in a quiet room.",
-                    )
-
-        self._service._complete_enrollment(self, samples)
-        with self._cond:
-            self._finished = True
-            self._blocks.clear()
-        self._close_fallback_stream()
-        if self.person_id == OWNER_ID:
-            return True, "Voice Lock enrolled and enabled."
-        return True, f"Voice enrolled for {self.name}."
-
-    def cancel(self) -> None:
-        """Cancel the enrollment session and release microphone routing."""
-        with self._cond:
-            self._cancelled = True
-            self._blocks.clear()
-            self._latest_block = None
-            self._cond.notify_all()
-        self._close_fallback_stream()
-        self._service._end_enrollment(self)
+def _score_profile(
+    emb: np.ndarray,
+    profile: BiometricProfile,
+) -> tuple[float, int]:
+    """Return (max_cosine, best_sample_idx) where -1 means centroid won."""
+    best = cosine(emb, profile.centroid) if profile.centroid is not None else -1.0
+    best_idx = -1
+    for idx, sample in enumerate(profile.samples):
+        sim = cosine(emb, sample)
+        if sim > best:
+            best = sim
+            best_idx = idx
+    return float(best if best > -1.0 else 0.0), best_idx
 
 
 class VoiceLockService:
@@ -454,27 +125,18 @@ class VoiceLockService:
         self._session: EnrollmentSession | None = None
         self._last_speaker_id: str | None = None
 
-        self._gate = VoiceGate(
-            vad=EnergyVad(
-                sample_rate=self._sample_rate,
-                floor_init=_ENROLL_VAD_FLOOR,
-                ratio=_ENROLL_VAD_RATIO,
-                min_rms=_ENROLL_VAD_MIN_RMS,
-            ),
-            sample_rate=self._sample_rate,
-            onset_s=0.12,
-            verify_s=0.65,
-            min_s=0.45,
-            end_silence_s=0.30,
-            open_silence_s=2.5,
-            reject_silence_s=0.45,
-        )
+        vad = create_vad(self._sample_rate)
+        self._vad_kind = "silero" if isinstance(vad, SileroVad) else "energy"
+        self._gate = VoiceGate(vad=vad, config=GateConfig(sample_rate=self._sample_rate))
+        self._lease = SpeakerLease()
+
         self._last_emit: Callable[[bytes], None] | None = None
         self._last_audio_at: float | None = None
         self._last_reject_log_at: float | None = None
         self._last_reject_verify_at: float | None = None
         self._last_missing_log_at: float | None = None
         self._last_reject_info: tuple[float, float] | None = None
+        self._last_reject_speech_s: float = 0.0
 
         self._queue: queue.Queue = queue.Queue(maxsize=_AUDIO_QUEUE_MAX)
         self._worker_lock = threading.Lock()
@@ -511,11 +173,11 @@ class VoiceLockService:
 
     def _voice_candidates(self) -> list[tuple[str, str, Role, BiometricProfile]]:
         if self._person_store is not None:
-            out: list[tuple[str, str, Role, BiometricProfile]] = []
-            for rec in self._person_store.active_people():
-                if rec.voice is not None:
-                    out.append((rec.person_id, rec.name, rec.role, rec.voice))
-            return out
+            return [
+                (rec.person_id, rec.name, rec.role, rec.voice)
+                for rec in self._person_store.active_people()
+                if rec.voice is not None
+            ]
         prof = self._get_profile()
         if prof is None:
             return []
@@ -555,12 +217,12 @@ class VoiceLockService:
                 )
                 self._worker.start()
 
-    def _enqueue_control(self, kind: str, callback: Any = None) -> bool:
+    def _enqueue_control(self, kind: str, payload: Any = None, callback: Any = None) -> bool:
         self._ensure_worker()
         with self._worker_lock:
             if self._stopped:
                 return False
-        item = (kind, None, callback)
+        item = (kind, payload, callback)
         try:
             self._queue.put_nowait(item)
             return True
@@ -576,9 +238,9 @@ class VoiceLockService:
             except queue.Full:
                 return False
 
-    def reset_gate(self) -> None:
-        """Thread-safely reset the verification gate to IDLE."""
-        self._reset_gate()
+    def reset_gate(self, *, keep_lease: bool = False) -> None:
+        """Reset gate/VAD state; revoke conversational lease unless `keep_lease=True`."""
+        self._reset_gate(keep_lease=keep_lease)
 
     def _clear_speaker(self) -> None:
         with self._state_lock:
@@ -586,12 +248,31 @@ class VoiceLockService:
         if self._identity_ctx is not None:
             self._identity_ctx.clear_speaker()
 
-    def _reset_gate(self) -> None:
-        self._clear_speaker()
+    def _set_speaker(self, match: IdentityMatch) -> None:
+        changed = False
+        with self._state_lock:
+            if self._last_speaker_id is not None and self._last_speaker_id != match.person_id:
+                self._lease.revoke()
+                changed = True
+            elif self._last_speaker_id is None:
+                changed = True
+            self._last_speaker_id = match.person_id
+        if self._identity_ctx is not None:
+            self._identity_ctx.set_speaker(match)
+        if changed and callable(self._on_speaker_change):
+            try:
+                self._on_speaker_change(match)
+            except Exception:
+                pass
+
+    def _reset_gate(self, *, keep_lease: bool = False) -> None:
+        if not keep_lease:
+            self._lease.revoke()
+            self._clear_speaker()
         with self._worker_lock:
             worker_alive = self._worker is not None and self._worker.is_alive()
         if worker_alive:
-            self._enqueue_control(_ITEM_RESET)
+            self._enqueue_control(_ITEM_RESET, payload=keep_lease)
         else:
             self._gate.reset()
             self._last_audio_at = None
@@ -633,61 +314,167 @@ class VoiceLockService:
                 except Exception:
                     pass
 
-    def _identify_with_score(self, pcm: np.ndarray) -> tuple[IdentityMatch | None, float, float]:
-        """Identify a PCM clip and return (match_or_None, best_score, threshold)."""
-        with self._state_lock:
-            threshold = VOICE_THRESHOLDS[self._sensitivity]
+    def _score_candidates(
+        self, pcm: np.ndarray
+    ) -> tuple[IdentityMatch | None, float, float | None, int]:
+        """Score a PCM clip against all active profiles, returning top match and margin."""
         embedder = self._get_embedder()
         candidates = self._voice_candidates()
         if not embedder.ready() or not candidates or pcm is None:
-            return None, 0.0, threshold
+            return None, 0.0, None, -1
         arr = np.asarray(pcm, dtype=np.int16).reshape(-1)
         if arr.size == 0:
-            return None, 0.0, threshold
-        arr = _trim_silence_for_embed(arr, self._sample_rate)
+            return None, 0.0, None, -1
 
         emb = embedder.embed(arr, self._sample_rate)
         if emb is None:
-            return None, 0.0, threshold
+            return None, 0.0, None, -1
 
-        best_match: IdentityMatch | None = None
-        highest_score = -1.0
+        scored: list[tuple[float, IdentityMatch, int]] = []
         for pid, name, role, profile in candidates:
-            score = best_score(emb, profile.samples, profile.centroid)
-            if score > highest_score:
-                highest_score = float(score)
-            if score >= threshold:
-                if best_match is None or score > best_match.score:
-                    best_match = IdentityMatch(pid, name, role, float(score))
-        if highest_score < -0.5:
-            highest_score = 0.0
-        return best_match, highest_score, threshold
+            score, sample_idx = _score_profile(emb, profile)
+            scored.append((score, IdentityMatch(pid, name, role, score), sample_idx))
+        scored.sort(key=lambda item: item[0], reverse=True)
+
+        best_val, best_match, best_idx = scored[0]
+        second_best: float | None = None
+        for score, match, _idx in scored[1:]:
+            if match.person_id != best_match.person_id:
+                second_best = float(score)
+                break
+        if best_val < -0.5:
+            best_val = 0.0
+        return best_match, float(best_val), second_best, best_idx
+
+    def _evaluate_verify(
+        self, ev: Verify
+    ) -> tuple[VerifyOutcome, IdentityMatch | None, float, float, float | None, int]:
+        """Apply progressive verification policy and role-safe speaker lease rules."""
+        with self._state_lock:
+            policy = VOICE_POLICIES[self._sensitivity]
+        now = self._clock.now()
+        viewer = self._identity_ctx.viewer() if self._identity_ctx is not None else None
+        best_match, score, second_best, best_idx = self._score_candidates(ev.pcm)
+
+        if best_match is not None and score >= policy.accept:
+            self._set_speaker(best_match)
+            self._lease.grant(best_match, now=now, second_best_score=second_best)
+            with self._state_lock:
+                self._last_reject_info = None
+                self._last_reject_speech_s = 0.0
+            return VerifyOutcome.ACCEPT, best_match, score, policy.accept, second_best, best_idx
+
+        if (
+            ev.final
+            and best_match is not None
+            and self._lease.allows_short_match(
+                best_match,
+                speech_s=ev.speech_s,
+                threshold=policy.lease_short,
+                now=now,
+                viewer=viewer,
+            )
+        ):
+            self._set_speaker(best_match)
+            with self._state_lock:
+                self._last_reject_info = None
+                self._last_reject_speech_s = 0.0
+            return (
+                VerifyOutcome.ACCEPT,
+                best_match,
+                score,
+                policy.lease_short,
+                second_best,
+                best_idx,
+            )
+
+        if not ev.final and score >= policy.hard_reject:
+            return VerifyOutcome.DEFER, None, score, policy.accept, second_best, best_idx
+
+        self._lease.revoke()
+        thr_used = policy.hard_reject if (not ev.final and score < policy.hard_reject) else policy.accept
+        with self._state_lock:
+            self._last_reject_info = (score, thr_used)
+            self._last_reject_speech_s = float(ev.speech_s)
+        return VerifyOutcome.REJECT, None, score, thr_used, second_best, best_idx
+
+    def _log_telemetry(
+        self,
+        ev: Verify,
+        score: float,
+        second_best: float | None,
+        best_sample: int,
+        thr: float,
+        lease_active: bool,
+        decision: VerifyOutcome,
+    ) -> None:
+        arr = np.asarray(ev.pcm, dtype=np.int16).reshape(-1)
+        dur_raw_s = float(arr.size / self._sample_rate) if self._sample_rate > 0 else 0.0
+        trimmed = trim_boundaries(
+            preprocess_pcm(arr, self._sample_rate), self._sample_rate
+        )
+        dur_trim_s = float(trimmed.size / self._sample_rate) if self._sample_rate > 0 else 0.0
+        snr_db = measure_clip_quality(arr, self._sample_rate).snr_db
+        tel = VerificationTelemetry(
+            dur_raw_s=dur_raw_s,
+            dur_trim_s=dur_trim_s,
+            speech_s=float(ev.speech_s),
+            ckpt=int(ev.checkpoint_idx),
+            final=bool(ev.final),
+            snr_db=float(snr_db),
+            score=float(score),
+            second_best=second_best,
+            best_sample=int(best_sample),
+            thr=float(thr),
+            lease=bool(lease_active),
+            vad=self._vad_kind,
+            decision=decision.value,
+        )
+        second_str = "none" if tel.second_best is None else f"{tel.second_best:.2f}"
+        self._log(
+            f"SYS: Voice telemetry dur_raw={tel.dur_raw_s:.2f}s "
+            f"dur_trim={tel.dur_trim_s:.2f}s speech={tel.speech_s:.2f}s "
+            f"ckpt={tel.ckpt} final={tel.final} snr={tel.snr_db:.1f}dB "
+            f"score={tel.score:.2f} second={second_str} sample={tel.best_sample} "
+            f"thr={tel.thr:.2f} lease={tel.lease} vad={tel.vad} decision={tel.decision}"
+        )
 
     def identify_clip(self, pcm: np.ndarray) -> IdentityMatch | None:
         """Synchronously identify an int16 PCM clip against all active voice profiles."""
-        match, _score, _thr = self._identify_with_score(pcm)
-        return match
+        with self._state_lock:
+            threshold = VOICE_POLICIES[self._sensitivity].accept
+        match, score, _second, _idx = self._score_candidates(pcm)
+        return match if match is not None and score >= threshold else None
 
     def verify_clip(self, pcm: np.ndarray) -> bool:
-        """Synchronously verify an arbitrary int16 PCM clip and update active speaker."""
-        match, score, threshold = self._identify_with_score(pcm)
-        if match is None:
+        """Synchronously verify an int16 PCM clip against the accept threshold."""
+        with self._state_lock:
+            threshold = VOICE_POLICIES[self._sensitivity].accept
+        match, score, second_best, _idx = self._score_candidates(pcm)
+        if match is None or score < threshold:
             with self._state_lock:
                 self._last_reject_info = (score, threshold)
             return False
-        changed = False
+        self._set_speaker(match)
+        self._lease.grant(match, now=self._clock.now(), second_best_score=second_best)
         with self._state_lock:
             self._last_reject_info = None
-            if self._last_speaker_id != match.person_id:
-                self._last_speaker_id = match.person_id
-                changed = True
-        if self._identity_ctx is not None:
-            self._identity_ctx.set_speaker(match)
-        if changed and callable(self._on_speaker_change):
-            try:
-                self._on_speaker_change(match)
-            except Exception:
-                pass
+        return True
+
+    def verify_wake_clip(self, pcm: np.ndarray) -> bool:
+        """Score a wake-word clip against `policy.wake`; grant lease only on full accept."""
+        with self._state_lock:
+            policy = VOICE_POLICIES[self._sensitivity]
+        match, score, second_best, _idx = self._score_candidates(pcm)
+        if match is None or score < policy.wake:
+            with self._state_lock:
+                self._last_reject_info = (score, policy.wake)
+            return False
+        self._set_speaker(match)
+        if score >= policy.accept:
+            self._lease.grant(match, now=self._clock.now(), second_best_score=second_best)
+        with self._state_lock:
+            self._last_reject_info = None
         return True
 
     def warmup(self) -> None:
@@ -715,7 +502,7 @@ class VoiceLockService:
         session_only: bool = False,
         notes: str | None = None,
     ) -> EnrollmentSession:
-        """Start a new 3-phrase enrollment session, cancelling any prior one."""
+        """Start a new 5-phrase bilingual enrollment session, cancelling any prior one."""
         pid = str(person_id or OWNER_ID).strip() or OWNER_ID
         display_name = str(name or OWNER_NAME).strip() or OWNER_NAME
         parsed_role = Role.OWNER if pid == OWNER_ID else Role.parse(role)
@@ -745,7 +532,7 @@ class VoiceLockService:
         )
         with self._state_lock:
             self._session = session
-        self._reset_gate()
+        self._reset_gate(keep_lease=False)
         return session
 
     def _complete_enrollment(
@@ -775,7 +562,8 @@ class VoiceLockService:
                 self._session = None
         if is_owner:
             config_manager.save_voice_lock_enabled(True)
-        self._reset_gate()
+        self._lease.revoke()
+        self._reset_gate(keep_lease=False)
 
     def _end_enrollment(self, session: EnrollmentSession) -> None:
         with self._state_lock:
@@ -788,7 +576,8 @@ class VoiceLockService:
         with self._state_lock:
             self._active = flag
         config_manager.save_voice_lock_enabled(flag)
-        self._reset_gate()
+        self._lease.revoke()
+        self._reset_gate(keep_lease=False)
 
     def set_sensitivity(self, sensitivity: Sensitivity | str) -> None:
         """Update verification sensitivity threshold and persist it."""
@@ -812,7 +601,8 @@ class VoiceLockService:
             self._profile = None
             self._active = False
         config_manager.save_voice_lock_enabled(False)
-        self._reset_gate()
+        self._lease.revoke()
+        self._reset_gate(keep_lease=False)
         return removed
 
     def status(self) -> dict[str, Any]:
@@ -831,6 +621,9 @@ class VoiceLockService:
             "enabled": bool(active and ready and enrolled),
             "active": bool(active),
             "sensitivity": sensitivity,
+            "vad_ready": bool(speaker_engine.is_vad_ready()),
+            "vad_kind": self._vad_kind,
+            "needs_model_upgrade": bool(speaker_engine.has_legacy_model()),
         }
 
     def stop(self) -> None:
@@ -894,12 +687,41 @@ class VoiceLockService:
             setattr(self, attr, now)
             self._log(message)
 
+    def _handle_ptt_release(self, on_done: Any) -> None:
+        accepted = False
+        try:
+            if not self.active:
+                accepted = True
+            elif not self._get_embedder().ready() or not self._is_enrolled():
+                self._gate.reset()
+                accepted = False
+            else:
+                prev_state = self._gate.state
+                events = self._gate.flush_on_release()
+                forwarded = self._handle_gate_events(events, self._last_emit)
+                if prev_state in (GateState.OPEN, GateState.IDLE):
+                    accepted = True
+                elif prev_state == GateState.VERIFYING:
+                    accepted = forwarded
+                else:
+                    accepted = False
+                self._gate.reset()
+                self._last_audio_at = None
+        finally:
+            if callable(on_done):
+                try:
+                    on_done(accepted)
+                except Exception:
+                    pass
+
     def _process_item(self, item: tuple[str, Any, Any]) -> None:
         kind, payload, emit = item
         if kind == _ITEM_RESET:
             self._gate.reset()
             self._last_audio_at = None
-            self._clear_speaker()
+            if not payload:
+                self._lease.revoke()
+                self._clear_speaker()
             return
 
         if kind == _ITEM_WAKE:
@@ -909,32 +731,7 @@ class VoiceLockService:
             return
 
         if kind == _ITEM_PTT_RELEASE:
-            on_done = emit
-            accepted = False
-            try:
-                if not self.active:
-                    accepted = True
-                elif not self._get_embedder().ready() or not self._is_enrolled():
-                    self._gate.reset()
-                    accepted = False
-                else:
-                    prev_state = self._gate.state
-                    events = self._gate.flush_on_release()
-                    forwarded = self._handle_gate_events(events, self._last_emit)
-                    if prev_state in (GateState.OPEN, GateState.IDLE):
-                        accepted = True
-                    elif prev_state == GateState.VERIFYING:
-                        accepted = forwarded
-                    else:
-                        accepted = False
-                    self._gate.reset()
-                    self._last_audio_at = None
-            finally:
-                if callable(on_done):
-                    try:
-                        on_done(accepted)
-                    except Exception:
-                        pass
+            self._handle_ptt_release(emit)
             return
 
         if kind != _ITEM_AUDIO:
@@ -949,8 +746,7 @@ class VoiceLockService:
                 emit(payload.tobytes())
             return
 
-        embedder = self._get_embedder()
-        if not embedder.ready():
+        if not self._get_embedder().ready():
             self._gate.reset()
             self._last_audio_at = None
             self._log_throttled(
@@ -982,6 +778,46 @@ class VoiceLockService:
         events = self._gate.push(payload)
         self._handle_gate_events(events, emit)
 
+    def _emit_blocks(self, blocks: list[np.ndarray], emit: Callable[[bytes], None]) -> None:
+        buf = bytearray()
+        for blk in blocks:
+            raw = blk.tobytes()
+            if buf and len(buf) + len(raw) > _MAX_EMIT_BYTES:
+                emit(bytes(buf))
+                buf.clear()
+            buf.extend(raw)
+            while len(buf) >= _MAX_EMIT_BYTES:
+                emit(bytes(buf[:_MAX_EMIT_BYTES]))
+                del buf[:_MAX_EMIT_BYTES]
+        if buf:
+            emit(bytes(buf))
+
+    def _handle_rejected(self) -> None:
+        with self._state_lock:
+            info = self._last_reject_info
+            speech_s = self._last_reject_speech_s
+        if info is not None:
+            score, thr = info
+            msg = (
+                f"SYS: Voice not recognized (score {score:.2f} < {thr:.2f}, "
+                f"{speech_s:.2f}s, {self._vad_kind}) — ignored."
+            )
+        else:
+            score, thr = 0.0, 0.0
+            msg = f"SYS: Voice not recognized ({self._vad_kind}) — ignored."
+        self._log_throttled("_last_reject_log_at", _REJECT_LOG_INTERVAL_S, msg)
+        if callable(self._on_voice_rejected):
+            now = self._clock.now()
+            if (
+                self._last_reject_verify_at is None
+                or (now - self._last_reject_verify_at) >= _REJECT_VERIFY_COOLDOWN_S
+            ):
+                self._last_reject_verify_at = now
+                try:
+                    self._on_voice_rejected(score, thr)
+                except Exception:
+                    pass
+
     def _handle_gate_events(
         self, events: list[Any], emit: Callable[[bytes], None] | None
     ) -> bool:
@@ -990,42 +826,15 @@ class VoiceLockService:
             if isinstance(ev, Forward):
                 forwarded = True
                 if emit is not None:
-                    buf = bytearray()
-                    for b in ev.blocks:
-                        raw = b.tobytes()
-                        if buf and len(buf) + len(raw) > _MAX_EMIT_BYTES:
-                            emit(bytes(buf))
-                            buf.clear()
-                        buf.extend(raw)
-                        while len(buf) >= _MAX_EMIT_BYTES:
-                            emit(bytes(buf[:_MAX_EMIT_BYTES]))
-                            del buf[:_MAX_EMIT_BYTES]
-                    if buf:
-                        emit(bytes(buf))
+                    self._emit_blocks(ev.blocks, emit)
             elif isinstance(ev, Verify):
-                accepted = self.verify_clip(ev.pcm)
-                res_events = self._gate.resolve(accepted)
+                outcome, _match, score, thr, second_best, best_idx = self._evaluate_verify(ev)
+                if config_manager.get_voice_lock_debug():
+                    lease_active = self._lease.active_speaker(self._clock.now()) is not None
+                    self._log_telemetry(ev, score, second_best, best_idx, thr, lease_active, outcome)
+                res_events = self._gate.resolve(outcome)
                 if self._handle_gate_events(res_events, emit):
                     forwarded = True
             elif isinstance(ev, Rejected):
-                with self._state_lock:
-                    info = self._last_reject_info
-                if info is not None:
-                    score, thr = info
-                    msg = f"SYS: Voice not recognized (score {score:.2f} < {thr:.2f}) — ignored."
-                else:
-                    score, thr = 0.0, 0.0
-                    msg = "SYS: Voice not recognized — ignored."
-                self._log_throttled("_last_reject_log_at", _REJECT_LOG_INTERVAL_S, msg)
-                if callable(self._on_voice_rejected):
-                    now = self._clock.now()
-                    if (
-                        self._last_reject_verify_at is None
-                        or (now - self._last_reject_verify_at) >= _REJECT_VERIFY_COOLDOWN_S
-                    ):
-                        self._last_reject_verify_at = now
-                        try:
-                            self._on_voice_rejected(score, thr)
-                        except Exception:
-                            pass
+                self._handle_rejected()
         return forwarded
