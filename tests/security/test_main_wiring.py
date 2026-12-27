@@ -190,6 +190,15 @@ class MainVoiceLockWiringTests(unittest.TestCase):
         self.assertEqual(fake_self._tail_until, 0.0)
         self.assertEqual(fake_self._tail_user_blocks, [])
 
+        # A second set_speaking(True) while already speaking must NOT reset the gate again.
+        fake_vl.reset_gate.reset_mock()
+        fake_self._tail_until = 555.0
+        fake_self._tail_user_blocks = [b"stale-2"]
+        JarvisLive.set_speaking(fake_self, True)
+        fake_vl.reset_gate.assert_not_called()
+        self.assertEqual(fake_self._tail_until, 0.0)
+        self.assertEqual(fake_self._tail_user_blocks, [])
+
         fake_vl.reset_gate.reset_mock()
         JarvisLive.set_speaking(fake_self, False)
         fake_vl.reset_gate.assert_not_called()

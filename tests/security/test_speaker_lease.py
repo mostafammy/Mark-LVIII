@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 import tempfile
 import unittest
@@ -165,6 +166,61 @@ class SpeakerLeaseTests(unittest.TestCase):
                 viewer=OWNER_DEFAULT,
             )
         )
+
+    def test_nan_inputs_fail_closed(self) -> None:
+        lease = SpeakerLease(lease_s=15.0, short_utterance_s=0.85, multi_speaker_margin=0.05)
+        short_thr = VOICE_POLICIES[Sensitivity.BALANCED].lease_short
+        nan_match = IdentityMatch("owner", "Owner", Role.OWNER, math.nan)
+
+        self.assertFalse(lease.grant(OWNER_HIGH, now=math.nan))
+        self.assertFalse(lease.grant(nan_match, now=10.0))
+        self.assertFalse(lease.grant(OWNER_HIGH, now=10.0, second_best_score=math.nan))
+        self.assertIsNone(lease.active_speaker(now=10.0))
+
+        self.assertTrue(lease.grant(OWNER_HIGH, now=10.0))
+        self.assertFalse(
+            lease.allows_short_match(
+                OWNER_SHORT,
+                speech_s=math.nan,
+                threshold=short_thr,
+                now=12.0,
+                viewer=OWNER_DEFAULT,
+            )
+        )
+        self.assertFalse(
+            lease.allows_short_match(
+                nan_match,
+                speech_s=0.50,
+                threshold=short_thr,
+                now=12.0,
+                viewer=OWNER_DEFAULT,
+            )
+        )
+        self.assertFalse(
+            lease.allows_short_match(
+                OWNER_SHORT,
+                speech_s=0.50,
+                threshold=math.nan,
+                now=12.0,
+                viewer=OWNER_DEFAULT,
+            )
+        )
+        # Lease is still active until a non-finite `now` expires it.
+        self.assertEqual(lease.active_speaker(now=12.0), OWNER_HIGH)
+        self.assertFalse(
+            lease.allows_short_match(
+                OWNER_SHORT,
+                speech_s=0.50,
+                threshold=short_thr,
+                now=math.nan,
+                viewer=OWNER_DEFAULT,
+            )
+        )
+        self.assertIsNone(lease.active_speaker(now=12.0))
+
+        self.assertTrue(lease.grant(OWNER_HIGH, now=20.0))
+        self.assertIsNone(lease.active_speaker(now=math.nan))
+        self.assertIsNone(lease.active_speaker(now=21.0))
 
 
 class ConfigVoiceLockDebugTests(unittest.TestCase):

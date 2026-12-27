@@ -453,11 +453,13 @@ class VoiceLockService:
             threshold = VOICE_POLICIES[self._sensitivity].accept
         match, score, second_best, _idx = self._score_candidates(pcm)
         if match is None or score < threshold:
+            self._lease.revoke()
             with self._state_lock:
                 self._last_reject_info = (score, threshold)
             return False
         self._set_speaker(match)
-        self._lease.grant(match, now=self._clock.now(), second_best_score=second_best)
+        if not self._lease.grant(match, now=self._clock.now(), second_best_score=second_best):
+            self._lease.revoke()
         with self._state_lock:
             self._last_reject_info = None
         return True
@@ -473,7 +475,8 @@ class VoiceLockService:
             return False
         self._set_speaker(match)
         if score >= policy.accept:
-            self._lease.grant(match, now=self._clock.now(), second_best_score=second_best)
+            if not self._lease.grant(match, now=self._clock.now(), second_best_score=second_best):
+                self._lease.revoke()
         with self._state_lock:
             self._last_reject_info = None
         return True

@@ -1437,13 +1437,15 @@ class JarvisLive:
 
     def set_speaking(self, value: bool):
         with self._speaking_lock:
+            was_speaking = self._is_speaking
             self._is_speaking = value
         if value:
             self._tail_until = 0.0
             self._tail_user_blocks.clear()
-            vl = getattr(self, "_voice_lock", None)
-            if vl is not None:
-                vl.reset_gate(keep_lease=True)
+            if not was_speaking:
+                vl = getattr(self, "_voice_lock", None)
+                if vl is not None:
+                    vl.reset_gate(keep_lease=True)
         else:
             # Hold the guard open across the device's own output latency plus a
             # margin for the room. The microphone is NOT muted during it — the

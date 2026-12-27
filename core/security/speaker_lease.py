@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import threading
 
 from core.security.identity import ANONYMOUS_GUEST, IdentityMatch
@@ -47,9 +48,11 @@ class SpeakerLease:
         """Grant or refresh the lease for a clearly separated recognized speaker."""
         if _is_anonymous_guest(match) or not match.person_id:
             return False
-        if (
-            second_best_score is not None
-            and (match.score - second_best_score) < self.multi_speaker_margin
+        if not math.isfinite(now) or not math.isfinite(match.score):
+            return False
+        if second_best_score is not None and (
+            not math.isfinite(second_best_score)
+            or not ((match.score - second_best_score) >= self.multi_speaker_margin)
         ):
             return False
         with self._lock:
@@ -62,7 +65,7 @@ class SpeakerLease:
         with self._lock:
             if self._holder is None:
                 return None
-            if float(now) >= self._expires_at:
+            if not (math.isfinite(now) and float(now) < self._expires_at):
                 self._holder = None
                 self._expires_at = 0.0
                 return None
@@ -85,11 +88,15 @@ class SpeakerLease:
             active = self.active_speaker(now)
             if active is None:
                 return False
-            if speech_s >= self.short_utterance_s:
+            if not (math.isfinite(speech_s) and speech_s < self.short_utterance_s):
                 return False
             if match.person_id != active.person_id or match.role != active.role:
                 return False
-            return match.score >= threshold
+            return (
+                math.isfinite(match.score)
+                and math.isfinite(threshold)
+                and match.score >= threshold
+            )
 
     def revoke(self) -> None:
         """Clear any active speaker lease immediately."""

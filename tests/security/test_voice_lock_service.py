@@ -1033,6 +1033,53 @@ class MultiPersonVoiceLockTests(unittest.TestCase):
         self.assertIsNone(svc._lease.active_speaker(self.clock.now()))
         svc.stop()
 
+    def test_verify_clip_ambiguous_margin_and_rejection_revoke_active_lease(self) -> None:
+        from core.security.person_store import Role
+
+        self.person_store.set_voice("owner", [OWNER_VEC])
+        alex = self.person_store.upsert_person("Alex", Role.GUEST)
+        self.person_store.set_voice(alex.person_id, [STRANGER_VEC], name="Alex", role=Role.GUEST)
+        svc = self._make(enabled=True)
+
+        clip = np.concatenate(tone_blocks(0.9, 300.0))
+        self.assertTrue(svc.verify_clip(clip))
+        self.assertIsNotNone(svc._lease.active_speaker(self.clock.now()))
+
+        # Ambiguous margin (< 0.05) still verifies above accept, but revokes the active lease.
+        ambiguous_vec = np.array([0.72, 0.69, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32)
+        orig_embed = svc._get_embedder().embed  # type: ignore[attr-defined]
+        svc._get_embedder().embed = lambda _pcm, _sr: ambiguous_vec  # type: ignore[attr-defined]
+        self.assertTrue(svc.verify_clip(clip))
+        self.assertIsNone(svc._lease.active_speaker(self.clock.now()))
+
+        # Re-grant lease, then verify a rejection revokes it.
+        svc._get_embedder().embed = orig_embed  # type: ignore[attr-defined]
+        self.assertTrue(svc.verify_clip(clip))
+        self.assertIsNotNone(svc._lease.active_speaker(self.clock.now()))
+
+        svc._get_embedder().embed = lambda _pcm, _sr: ORTHO_2_VEC.copy()  # type: ignore[attr-defined]
+        self.assertFalse(svc.verify_clip(clip))
+        self.assertIsNone(svc._lease.active_speaker(self.clock.now()))
+        svc.stop()
+
+    def test_verify_wake_clip_ambiguous_margin_revokes_active_lease(self) -> None:
+        from core.security.person_store import Role
+
+        self.person_store.set_voice("owner", [OWNER_VEC])
+        alex = self.person_store.upsert_person("Alex", Role.GUEST)
+        self.person_store.set_voice(alex.person_id, [STRANGER_VEC], name="Alex", role=Role.GUEST)
+        svc = self._make(enabled=True)
+
+        clip = np.concatenate(tone_blocks(0.9, 300.0))
+        self.assertTrue(svc.verify_wake_clip(clip))
+        self.assertIsNotNone(svc._lease.active_speaker(self.clock.now()))
+
+        ambiguous_vec = np.array([0.72, 0.69, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32)
+        svc._get_embedder().embed = lambda _pcm, _sr: ambiguous_vec  # type: ignore[attr-defined]
+        self.assertTrue(svc.verify_wake_clip(clip))
+        self.assertIsNone(svc._lease.active_speaker(self.clock.now()))
+        svc.stop()
+
     def test_expired_guest_voice_is_rejected(self) -> None:
         from core.security.person_store import Role
         self.person_store.set_voice("owner", [OWNER_VEC])
