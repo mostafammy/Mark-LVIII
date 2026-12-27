@@ -82,6 +82,7 @@ from memory.config_manager     import (
     get_brief_enabled, get_media_resolution, get_proactive_audio_enabled,
     get_push_to_talk_enabled, get_thinking_enabled, get_turn_tuning, get_voice,
     get_wake_word_enabled, save_wake_word_enabled,    get_input_device, get_output_device,
+    get_voice_lock_sensitivity,
 )
 from core                     import gemini as _gemini
 from core.plugin_loader        import discover_plugins
@@ -101,6 +102,7 @@ from core.security.identity    import IdentityContext, IdentityMatch, InputSourc
 from core.security.person_store import OWNER_ID, PersonStore, Role
 from core.security.ports       import MonotonicClock
 from core.security.profile_store import ProfileStore
+from core.security.sensitivity import Sensitivity, VOICE_POLICIES
 from core.security.speaker_engine import SherpaSpeakerEmbedder
 from core.security.voice_lock_service import VoiceLockService
 
@@ -650,6 +652,8 @@ class JarvisLive:
         # guessed; see _play_audio.
         self._out_latency          = 0.20    # seconds, replaced with the real value
         self._tail_until           = 0.0     # monotonic time the echo tail expires
+        self._tail_user_blocks: list = []
+        self._hard_reject_times: list[float] = []
         # Wall-clock time at which the audio written next will begin to sound.
         # The mouth is scheduled against this, never against "now": batches are
         # handed to the device far faster than they play, so "now" ran the lips
@@ -870,7 +874,7 @@ class JarvisLive:
                 on_detect=self._on_wake_detected,
                 logger=lambda m: print(f"[Wake] {m}"),
                 notify=lambda m: self.ui.write_log(f"SYS: {m}"),
-                verify=lambda pcm: (not self._voice_lock.active) or self._voice_lock.verify_clip(pcm),
+                verify=lambda pcm: (not self._voice_lock.active) or self._voice_lock.verify_wake_clip(pcm),
             )
         if not self._wake_detector.ready:
             return self._wake_detector.start()
@@ -1102,6 +1106,17 @@ class JarvisLive:
 
     def _on_voice_rejected(self, score: float, threshold: float) -> None:
         """Cross-check the camera when Voice Lock hears an unrecognized voice."""
+        sens = Sensitivity.parse(get_voice_lock_sensitivity())
+        hard_reject = VOICE_POLICIES[sens].hard_reject
+        if score >= hard_reject:
+            lock_on_empty = False
+        else:
+            now = time.monotonic()
+            self._hard_reject_times = [
+                t for t in self._hard_reject_times if now - t <= 20.0
+            ]
+            self._hard_reject_times.append(now)
+            lock_on_empty = len(self._hard_reject_times) >= 2
         getter = getattr(self, "_face_svc_getter", None)
         if not callable(getter):
             return
@@ -1111,7 +1126,7 @@ class JarvisLive:
                 face_svc.trigger_verification(
                     "unknown_voice",
                     lock_on_stranger=True,
-                    lock_on_empty=True,
+                    lock_on_empty=lock_on_empty,
                 )
         except Exception:
             pass
@@ -1425,6 +1440,10 @@ class JarvisLive:
             self._is_speaking = value
         if value:
             self._tail_until = 0.0
+            self._tail_user_blocks.clear()
+            vl = getattr(self, "_voice_lock", None)
+            if vl is not None:
+                vl.reset_gate(keep_lease=True)
         else:
             # Hold the guard open across the device's own output latency plus a
             # margin for the room. The microphone is NOT muted during it — the
@@ -2168,16 +2187,26 @@ class JarvisLive:
             # it was addressed, and answers its own last sentence. The microphone
             # stays OPEN — the guard only drops blocks that are our own voice, so
             # replying the instant it stops still works.
+            buffered_tail: list = []
             if self._tail_active():
                 try:
                     if not self._echo.is_user_speech(
                             indata, SEND_SAMPLE_RATE, _pcm_level(indata)):
+                        self._tail_user_blocks.clear()
                         return
-                    self._tail_until = 0.0      # a real voice ends the tail early
+                    self._tail_user_blocks.append(indata.copy())
+                    if len(self._tail_user_blocks) < 3:
+                        return
+                    buffered_tail = list(self._tail_user_blocks[:-1])
+                    self._tail_user_blocks.clear()
+                    self._tail_until = 0.0      # confirmed real voice ends the tail
                 except Exception:
+                    self._tail_user_blocks.clear()
                     return
-            elif self._echo._hist:
-                self._echo.reset()
+            elif self._echo._hist or self._tail_user_blocks:
+                if self._echo._hist:
+                    self._echo.reset()
+                self._tail_user_blocks.clear()
 
             # ── Push-to-talk ─────────────────────────────────────────────────
             # When it is on the microphone is closed by default and the chord
@@ -2193,8 +2222,12 @@ class JarvisLive:
                     {"data": b, "mime_type": "audio/pcm"},
                 )
                 if self._voice_lock.active or self._voice_lock.enrolling:
+                    for _blk in buffered_tail:
+                        self._voice_lock.feed(_blk, emit)
                     self._voice_lock.feed(indata, emit)
                 else:
+                    for _blk in buffered_tail:
+                        emit(_blk.tobytes())
                     emit(indata.tobytes())
                 # Feed the live mic level to the HUD so the waveform reacts to
                 # the user's actual voice while listening. Purely cosmetic — any

@@ -164,6 +164,200 @@ class MainVoiceLockWiringTests(unittest.TestCase):
         self.assertIn("verify_for_sensitive_tool", SRC)
         self.assertIn("allowed_tools=", SRC)
 
+    def test_set_speaking_resets_gate_preserving_lease(self) -> None:
+        import threading
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock
+        from main import JarvisLive
+
+        fake_vl = MagicMock()
+        fake_ui = MagicMock()
+        fake_ui.muted = False
+        fake_self = SimpleNamespace(
+            _speaking_lock=threading.Lock(),
+            _is_speaking=False,
+            _tail_until=999.0,
+            _tail_user_blocks=[b"stale"],
+            _out_latency=0.2,
+            _out_level=0.5,
+            _voice_lock=fake_vl,
+            ui=fake_ui,
+        )
+
+        JarvisLive.set_speaking(fake_self, True)
+
+        fake_vl.reset_gate.assert_called_once_with(keep_lease=True)
+        self.assertEqual(fake_self._tail_until, 0.0)
+        self.assertEqual(fake_self._tail_user_blocks, [])
+
+        fake_vl.reset_gate.reset_mock()
+        JarvisLive.set_speaking(fake_self, False)
+        fake_vl.reset_gate.assert_not_called()
+
+    def test_echo_tail_requires_consecutive_user_blocks(self) -> None:
+        import asyncio
+        import threading
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock, patch
+        import numpy as np
+        import main
+
+        class _StopListen(RuntimeError):
+            pass
+
+        captured: dict = {}
+
+        def fake_input_stream(**kwargs):
+            captured["cb"] = kwargs["callback"]
+            raise _StopListen("captured")
+
+        fake_echo = MagicMock()
+        fake_echo._hist = [1]
+        speech_results = iter([True, True, False, True, True, True])
+        fake_echo.is_user_speech.side_effect = lambda *_a, **_kw: next(speech_results)
+
+        fed_blocks: list[np.ndarray] = []
+        fake_vl = SimpleNamespace(
+            active=True,
+            enrolling=False,
+            feed=lambda blk, emit: (fed_blocks.append(blk.copy()), emit(blk.tobytes())),
+        )
+        fake_ui = MagicMock()
+        fake_ui.muted = False
+        fake_self = SimpleNamespace(
+            _voice_lock=fake_vl,
+            _wake_enabled=False,
+            _awake=True,
+            _wake_detector=None,
+            _speaking_lock=threading.Lock(),
+            _is_speaking=False,
+            _echo=fake_echo,
+            _tail_until=float("inf"),
+            _tail_active=lambda: fake_self._tail_until > 0.0,
+            _tail_user_blocks=[],
+            _ptt_enabled=False,
+            _ptt_held=False,
+            _phone_active=False,
+            _identity_ctx=MagicMock(),
+            out_queue=asyncio.Queue(),
+            ui=fake_ui,
+        )
+
+        async def _run() -> None:
+            with (
+                patch.object(main.inputlock, "held", return_value=False),
+                patch.object(main, "get_input_device", return_value=None),
+                patch.object(main.audio_devices, "resolve", return_value=None),
+                patch.object(main.sd, "InputStream", side_effect=fake_input_stream),
+            ):
+                with self.assertRaises(_StopListen):
+                    await main.JarvisLive._listen_audio(fake_self)
+
+            cb = captured["cb"]
+            b = [np.full((4, 1), i, dtype=np.int16) for i in range(1, 8)]
+
+            # 2 True blocks -> still in tail, nothing fed yet.
+            cb(b[0], 4, None, None)
+            cb(b[1], 4, None, None)
+            self.assertGreater(fake_self._tail_until, 0.0)
+            self.assertEqual(len(fake_self._tail_user_blocks), 2)
+            self.assertEqual(fed_blocks, [])
+
+            # False resets consecutive counter / buffer.
+            cb(b[2], 4, None, None)
+            self.assertGreater(fake_self._tail_until, 0.0)
+            self.assertEqual(fake_self._tail_user_blocks, [])
+            self.assertEqual(fed_blocks, [])
+
+            # 3 consecutive True blocks exit tail and flush b[3], b[4], b[5] in order.
+            cb(b[3], 4, None, None)
+            cb(b[4], 4, None, None)
+            self.assertGreater(fake_self._tail_until, 0.0)
+            self.assertEqual(fed_blocks, [])
+            cb(b[5], 4, None, None)
+            self.assertEqual(fake_self._tail_until, 0.0)
+            self.assertEqual(fake_self._tail_user_blocks, [])
+            self.assertEqual([int(x[0, 0]) for x in fed_blocks], [4, 5, 6])
+
+            # Next block bypasses tail and forwards immediately.
+            cb(b[6], 4, None, None)
+            self.assertEqual([int(x[0, 0]) for x in fed_blocks], [4, 5, 6, 7])
+            fake_echo.reset.assert_called_once()
+
+        asyncio.run(_run())
+
+    def test_on_voice_rejected_contains_borderline_blast_radius(self) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock, patch
+        import main
+
+        face_svc = MagicMock()
+        fake_self = SimpleNamespace(
+            _face_svc_getter=lambda: face_svc,
+            _hard_reject_times=[],
+        )
+
+        # Balanced policy has hard_reject=0.26.
+        with (
+            patch.object(main, "get_voice_lock_sensitivity", return_value="balanced"),
+            patch.object(main.time, "monotonic", side_effect=[100.0, 110.0, 140.0]),
+        ):
+            # Borderline score (0.35 >= 0.26) -> lock_on_empty=False.
+            main.JarvisLive._on_voice_rejected(fake_self, 0.35, 0.46)
+            # Single hard reject (0.10 < 0.26) at t=100.0 -> lock_on_empty=False.
+            main.JarvisLive._on_voice_rejected(fake_self, 0.10, 0.46)
+            # Second hard reject (0.12 < 0.26) at t=110.0 (within 20 s) -> lock_on_empty=True.
+            main.JarvisLive._on_voice_rejected(fake_self, 0.12, 0.46)
+            # Third hard reject at t=140.0 (> 20 s after prior rejects) -> lock_on_empty=False.
+            main.JarvisLive._on_voice_rejected(fake_self, 0.11, 0.46)
+
+        calls = face_svc.trigger_verification.call_args_list
+        self.assertEqual(len(calls), 4)
+        self.assertEqual(
+            [c.kwargs["lock_on_empty"] for c in calls],
+            [False, False, True, False],
+        )
+        self.assertTrue(all(c.kwargs["lock_on_stranger"] is True for c in calls))
+
+    def test_wake_detector_uses_verify_wake_clip(self) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock, patch
+        import numpy as np
+        import main
+
+        captured: dict = {}
+
+        def fake_detector(**kwargs):
+            captured["verify"] = kwargs["verify"]
+            det = MagicMock()
+            det.ready = False
+            det.start.return_value = True
+            return det
+
+        fake_vl = MagicMock()
+        fake_vl.active = True
+        fake_vl.verify_wake_clip.return_value = True
+        fake_self = SimpleNamespace(
+            _wake_detector=None,
+            _on_wake_detected=lambda: None,
+            _voice_lock=fake_vl,
+            ui=MagicMock(),
+        )
+
+        with patch.object(main, "WakeWordDetector", side_effect=fake_detector):
+            ok = main.JarvisLive._ensure_wake_detector(fake_self)
+
+        self.assertTrue(ok)
+        pcm = np.zeros(160, dtype=np.int16)
+        self.assertTrue(captured["verify"](pcm))
+        fake_vl.verify_wake_clip.assert_called_once_with(pcm)
+        fake_vl.verify_clip.assert_not_called()
+
+        fake_vl.verify_wake_clip.reset_mock()
+        fake_vl.active = False
+        self.assertTrue(captured["verify"](pcm))
+        fake_vl.verify_wake_clip.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
