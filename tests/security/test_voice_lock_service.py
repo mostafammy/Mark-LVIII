@@ -893,7 +893,7 @@ class SpeakerEngineTests(unittest.TestCase):
                 _, kwargs = fake_stream.accept_waveform.call_args
                 self.assertEqual(kwargs["sample_rate"], 16000)
                 self.assertEqual(kwargs["waveform"].dtype, np.float32)
-                self.assertAlmostEqual(float(kwargs["waveform"][0]), 0.5, places=4)
+                self.assertAlmostEqual(float(kwargs["waveform"][0]), 0.25, places=4)
 
     def test_install_and_download_pip_failure_never_raises(self) -> None:
         from core.security import speaker_engine
@@ -917,6 +917,9 @@ class SpeakerEngineTests(unittest.TestCase):
         fake_mod = types.ModuleType("sherpa_onnx")
         fake_mod.SpeakerEmbeddingExtractorConfig = MagicMock(return_value=object())
         fake_mod.SpeakerEmbeddingExtractor = MagicMock(return_value=fake_extractor)
+        fake_mod.SileroVadModelConfig = MagicMock(return_value=object())
+        fake_mod.VadModelConfig = MagicMock(return_value=object())
+        fake_mod.VoiceActivityDetector = MagicMock(return_value=MagicMock())
 
         fake_resp = MagicMock()
         fake_resp.__enter__ = MagicMock(return_value=fake_resp)
@@ -925,8 +928,10 @@ class SpeakerEngineTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             target = Path(tmp) / "models" / "voice" / "wespeaker.onnx"
+            vad_target = Path(tmp) / "models" / "voice" / "silero_vad.onnx"
             with (
                 patch.object(speaker_engine, "MODEL_PATH", target),
+                patch.object(speaker_engine, "VAD_MODEL_PATH", vad_target),
                 patch.object(speaker_engine, "is_installed", return_value=True),
                 patch.dict(sys.modules, {"sherpa_onnx": fake_mod}),
                 patch("requests.get", return_value=fake_resp),
@@ -935,6 +940,120 @@ class SpeakerEngineTests(unittest.TestCase):
                 self.assertTrue(ok, msg)
                 self.assertTrue(target.is_file())
                 self.assertFalse(target.with_suffix(".onnx.part").exists())
+                self.assertTrue(vad_target.is_file())
+                self.assertFalse(vad_target.with_suffix(".onnx.part").exists())
+
+    def test_speaker_engine_targets_resnet34_lm_and_silero_vad(self) -> None:
+        from core.security import speaker_engine
+
+        self.assertEqual(speaker_engine.MODEL_ID, "wespeaker_en_voxceleb_resnet34_LM")
+        self.assertEqual(
+            speaker_engine.MODEL_URL,
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/"
+            "speaker-recongition-models/wespeaker_en_voxceleb_resnet34_LM.onnx",
+        )
+        self.assertEqual(speaker_engine.MODEL_PATH.name, "wespeaker_en_voxceleb_resnet34_LM.onnx")
+        self.assertEqual(speaker_engine.LEGACY_MODEL_PATH.name, "wespeaker_en_voxceleb_resnet34.onnx")
+        self.assertEqual(
+            speaker_engine.VAD_MODEL_URL,
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx",
+        )
+        self.assertEqual(speaker_engine.VAD_MODEL_PATH.name, "silero_vad.onnx")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            legacy = Path(tmp) / "wespeaker_en_voxceleb_resnet34.onnx"
+            new_model = Path(tmp) / "wespeaker_en_voxceleb_resnet34_LM.onnx"
+            with (
+                patch.object(speaker_engine, "LEGACY_MODEL_PATH", legacy),
+                patch.object(speaker_engine, "MODEL_PATH", new_model),
+            ):
+                self.assertFalse(speaker_engine.has_legacy_model())
+                legacy.write_bytes(b"legacy")
+                self.assertTrue(speaker_engine.has_legacy_model())
+                new_model.write_bytes(b"new")
+                self.assertFalse(speaker_engine.has_legacy_model())
+
+    def test_embed_runs_preprocess_and_trim_boundaries_before_extractor(self) -> None:
+        from core.security import speaker_engine
+
+        calls: list[tuple[str, int]] = []
+        fake_stream = MagicMock()
+        fake_extractor = MagicMock()
+        fake_extractor.dim = 4
+        fake_extractor.create_stream.return_value = fake_stream
+        fake_extractor.is_ready.return_value = True
+        fake_extractor.compute.return_value = [1.0, 0.0, 0.0, 0.0]
+
+        fake_mod = types.ModuleType("sherpa_onnx")
+        fake_mod.SpeakerEmbeddingExtractorConfig = MagicMock(return_value=object())
+        fake_mod.SpeakerEmbeddingExtractor = MagicMock(return_value=fake_extractor)
+
+        def fake_preprocess(pcm, sample_rate=16000):
+            calls.append(("preprocess", sample_rate))
+            return np.full(64, 0.25, dtype=np.float32)
+
+        def fake_trim(pcm_f32, sample_rate=16000, **kwargs):
+            calls.append(("trim", sample_rate))
+            return pcm_f32[:32]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            model_file = Path(tmp) / "model.onnx"
+            model_file.write_bytes(b"0" * 1_100_000)
+            with (
+                patch.object(speaker_engine, "is_installed", return_value=True),
+                patch.object(speaker_engine, "preprocess_pcm", side_effect=fake_preprocess),
+                patch.object(speaker_engine, "trim_boundaries", side_effect=fake_trim),
+                patch.dict(sys.modules, {"sherpa_onnx": fake_mod}),
+            ):
+                emb = speaker_engine.SherpaSpeakerEmbedder(model_path=model_file)
+                vec = emb.embed(np.ones(128, dtype=np.int16), 16000)
+
+        self.assertIsNotNone(vec)
+        self.assertEqual(calls, [("preprocess", 16000), ("trim", 16000)])
+        _, kwargs = fake_stream.accept_waveform.call_args
+        self.assertEqual(kwargs["sample_rate"], 16000)
+        self.assertEqual(kwargs["waveform"].size, 32)
+
+    def test_install_and_download_fetches_both_speaker_and_vad_models(self) -> None:
+        from core.security import speaker_engine
+
+        requested: list[tuple[str, Path, int]] = []
+
+        def fake_download(url, target, min_bytes, label, logger, tell):
+            requested.append((url, Path(target), min_bytes))
+            Path(target).parent.mkdir(parents=True, exist_ok=True)
+            Path(target).write_bytes(b"0" * min_bytes)
+            return True, ""
+
+        fake_mod = types.ModuleType("sherpa_onnx")
+        fake_mod.SpeakerEmbeddingExtractorConfig = MagicMock(return_value=object())
+        fake_mod.SpeakerEmbeddingExtractor = MagicMock(return_value=MagicMock())
+        fake_mod.SileroVadModelConfig = MagicMock(return_value=object())
+        fake_mod.VadModelConfig = MagicMock(return_value=object())
+        fake_mod.VoiceActivityDetector = MagicMock(return_value=MagicMock())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            speaker_target = Path(tmp) / "wespeaker_en_voxceleb_resnet34_LM.onnx"
+            vad_target = Path(tmp) / "silero_vad.onnx"
+            with (
+                patch.object(speaker_engine, "MODEL_PATH", speaker_target),
+                patch.object(speaker_engine, "VAD_MODEL_PATH", vad_target),
+                patch.object(speaker_engine, "is_installed", return_value=True),
+                patch.object(speaker_engine, "_download_file", side_effect=fake_download),
+                patch.dict(sys.modules, {"sherpa_onnx": fake_mod}),
+            ):
+                ok, msg = speaker_engine.install_and_download(logger=lambda _m: None)
+
+        self.assertTrue(ok, msg)
+        self.assertEqual(
+            [item[1] for item in requested],
+            [speaker_target, vad_target],
+        )
+        self.assertEqual(requested[0][0], speaker_engine.MODEL_URL)
+        self.assertEqual(requested[1][0], speaker_engine.VAD_MODEL_URL)
+        self.assertEqual(requested[1][2], 200_000)
+        fake_mod.SpeakerEmbeddingExtractor.assert_called_once()
+        fake_mod.VoiceActivityDetector.assert_called_once()
 
     def test_pip_install_argv_prefers_pip_when_present(self) -> None:
         from core import paths
