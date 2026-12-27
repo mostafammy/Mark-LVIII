@@ -51,6 +51,15 @@ class SpeakerEmbedder(Protocol):
 
 
 @runtime_checkable
+class VadDetector(Protocol):
+    """Port for voice activity detection on mono PCM blocks."""
+
+    def is_speech(self, block: np.ndarray) -> bool: ...
+
+    def reset(self) -> None: ...
+
+
+@runtime_checkable
 class LockPort(Protocol):
     """Port controlling the lock screen overlay and live feedback."""
 

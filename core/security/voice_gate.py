@@ -9,42 +9,10 @@ from typing import Union
 
 import numpy as np
 
+from core.security.ports import VadDetector
+from core.security.vad import AdaptiveEnergyVad
 
-class EnergyVad:
-    """Adaptive energy-based voice activity detector on int16 PCM blocks."""
-
-    def __init__(
-        self,
-        sample_rate: int = 16000,
-        floor_init: float = 300.0,
-        ratio: float = 3.0,
-        min_rms: float = 200.0,
-        ema_alpha: float = 0.05,
-    ) -> None:
-        self._sample_rate = int(sample_rate)
-        self._noise_floor = float(floor_init)
-        self._ratio = float(ratio)
-        self._min_rms = float(min_rms)
-        self._ema_alpha = float(ema_alpha)
-
-    @property
-    def noise_floor(self) -> float:
-        """Current adaptive background RMS estimate."""
-        return self._noise_floor
-
-    def is_speech(self, block: np.ndarray) -> bool:
-        """Return True if `block` int16 RMS exceeds the adaptive threshold."""
-        samples = np.asarray(block, dtype=np.float64)
-        if samples.size == 0:
-            return False
-        rms = float(np.sqrt(np.mean(samples * samples)))
-        threshold = max(self._min_rms, self._ratio * self._noise_floor)
-        if rms > threshold:
-            return True
-        self._noise_floor = (
-            (1.0 - self._ema_alpha) * self._noise_floor + self._ema_alpha * rms
-        )
-        return False
+EnergyVad = AdaptiveEnergyVad
 
 
 class GateState(str, Enum):
@@ -89,7 +57,7 @@ class VoiceGate:
 
     def __init__(
         self,
-        vad: EnergyVad,
+        vad: VadDetector,
         sample_rate: int = 16000,
         preroll_s: float = 0.32,
         onset_s: float = 0.16,
